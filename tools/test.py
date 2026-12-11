@@ -27,6 +27,7 @@ def main() -> None:
     p.add_argument('--list', action='store_true')
     p.add_argument('--format', action='store_true')
     p.add_argument('--vet', action='store_true')
+    p.add_argument('--vet-only', action='store_true')
     args = p.parse_args()
 
     module_match = re.search(
@@ -61,18 +62,19 @@ def main() -> None:
     vmodules_val = os.pathsep.join(parts)
     env = dict(os.environ, V_C_ERROR_BUG_REPORT_DISABLED='1', VMODULES=vmodules_val)
 
-    if args.format or args.vet:
+    if args.format or args.vet or args.vet_only:
         sources = sorted(path.relative_to(ROOT) for path in ROOT.rglob('*.v') if eligible(path, module))
         for path in sources:
             if args.format:
                 subprocess.run([v, 'fmt', '-verify', str(path)], cwd=ROOT, env=env, check=True)
-            if args.vet:
+            if args.vet or args.vet_only:
                 result = subprocess.run([v, 'vet', str(path)], cwd=ROOT, env=env, capture_output=True)
                 if result.returncode or result.stdout or result.stderr:
                     sys.stdout.buffer.write(result.stdout)
                     sys.stderr.buffer.write(result.stderr)
                     raise SystemExit(f'v vet failed for {path} (status {result.returncode})')
-        return
+        if args.vet_only:
+            return
 
     vflags = shlex.split(os.environ.get('VFLAGS', ''))
     for path in tests:
