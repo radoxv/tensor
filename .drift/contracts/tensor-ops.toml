@@ -1,0 +1,113 @@
+drift = "0.3"
+id = "tensor-ops"
+intent = "Verify strided and contiguous tensor reductions, broadcast addition, scale, FMA-discriminating AXPY, 2D matmul, and i64 overflow policies with explicit kernels policies and strict error atomicity."
+
+[use]
+profile = "tensor-api@1"
+
+[scope]
+surface = "tensor.ops"
+writes = ["out"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["ops.v", "ops_test.v"]
+
+[cases.ops-sum-and-dot-strict-strided]
+at = ["unit"]
+writes = []
+when.operation = "ops_sum_dot_strided"
+when.samples = [1.0, 2.0, 3.0, 4.0]
+when.samples_b = [4.0, 3.0, 2.0, 1.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "sum=10|flipped_sum=10|comp=1|dot=20|flipped_dot=30"
+
+[cases.ops-sum-unset-and-nan-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ops_sum_errors"
+when.samples = [1.0, 2.0]
+then.ok = false
+then.error_code = "66013"
+then.category = "invalid_input"
+then.text_output = "unset=66001|nan=66013"
+
+[cases.ops-add-into-broadcast-success]
+at = ["unit"]
+writes = ["out"]
+when.operation = "ops_add_broadcast"
+when.samples = [10.0, 20.0]
+when.samples_b = [1.0, 2.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "11,12,21,22"
+
+[cases.ops-add-into-overlap-denied-atomic]
+at = ["unit"]
+writes = []
+when.operation = "ops_add_overlap_atomic"
+when.samples = [10.0, 20.0, 30.0, 40.0]
+then.ok = false
+then.error_code = "66009"
+then.category = "conflict"
+then.text_output = "forbid=66009:10,20,30,40|staggered=66009:10,20,30,40|transposed=66009:10,20,30,40"
+
+[cases.ops-scale-into-in-place-and-nan-atomic]
+at = ["unit"]
+writes = []
+when.operation = "ops_scale_nan_atomic"
+when.samples = [1.0, 2.0, 3.0]
+then.ok = false
+then.error_code = "66013"
+then.category = "invalid_input"
+then.text_output = "1,2,3"
+
+[cases.ops-axpy-into-strict-fma-discriminates]
+at = ["unit"]
+writes = ["out"]
+when.operation = "ops_axpy_fma_bits"
+then.ok = true
+then.error_code = ""
+then.text_output = "strict=0xbc90000000000000|approx=0x0000000000000000"
+
+[cases.ops-matmul-strided-success]
+at = ["unit"]
+writes = ["out"]
+when.operation = "ops_matmul_strided"
+when.samples = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "14,32,32,77"
+
+[cases.ops-matmul-late-overflow-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "ops_matmul_overflow_atomic"
+then.ok = false
+then.error_code = "66013"
+then.category = "invalid_input"
+then.text_output = "9,9,9,9"
+
+[cases.ops-sum-i64-checked-overflow-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ops_sum_i64_checked"
+then.ok = false
+then.error_code = "66003"
+then.category = "invalid_input"
+
+[cases.ops-sum-i64-saturating-and-wrapping-exact]
+at = ["unit"]
+writes = []
+when.operation = "ops_sum_i64_sat_wrap"
+then.ok = true
+then.error_code = ""
+then.text_output = "sat=9223372036854775806|wrap=9223372036854775807"
+
+[approval]
+behavior_ref = "dr2b:09ac003f852a"
+assurance_ref = "dr2a:919e5c8ac8cf"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T17:16:37Z

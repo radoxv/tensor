@@ -1,0 +1,112 @@
+drift = "0.3"
+id = "tensor-dlpack"
+intent = "Verify DLPack v1.0 DLManagedTensorVersioned 64-bit C-ABI sizes and field offsets, read-only borrowed export, O(1) owning move with budget lease lifecycle, single-consumption enforcement, atomic consume_dlpack_copy, foreign negative-stride and null-strides bounds checks, and alignment/device/version rejection."
+
+[use]
+profile = "tensor-api@1"
+
+[scope]
+surface = "tensor.dlpack"
+writes = ["capsule", "tensor", "budget"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["dlpack.v", "dlpack_test.v"]
+
+[cases.dlpack-v1-abi-sizes-and-offsets]
+at = ["unit"]
+writes = []
+when.operation = "dlpack_v1_abi"
+then.ok = true
+then.error_code = ""
+then.text_output = "sz=8,8,4,48,80|moff=0,8,16,24,32|toff=0,8,16,20,24,32,40|lanes2=66011|bad_dev=66012"
+
+[cases.dlpack-borrowed-readonly-and-negative-stride]
+at = ["unit"]
+writes = ["capsule"]
+when.operation = "dlpack_borrowed_roundtrip"
+when.samples = [10.0, 20.0, 30.0, 40.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "flags=1|owns=false|view=40,30,20,10|copy=40,30,20,10"
+
+[cases.dlpack-into-owned-move-budget-lifecycle]
+at = ["unit"]
+writes = ["tensor", "capsule", "budget"]
+when.operation = "dlpack_into_owned_budget"
+when.int_arg = 8
+when.int_limit = 4096
+then.ok = true
+then.error_code = ""
+then.text_output = "same_addr=true|src_valid=false|held_after_move=true|held_after_take=true|used_after_deleter=0"
+
+[cases.dlpack-single-consume-prevents-double-take]
+at = ["unit"]
+writes = ["capsule"]
+when.operation = "dlpack_single_consume"
+then.ok = true
+then.error_code = ""
+then.text_output = "first_ok=true|second_err=66016|second_cat=closed|consumed_after_destroy=true"
+
+[cases.dlpack-consume-copy-dtype-mismatch-atomic]
+at = ["unit"]
+writes = []
+when.operation = "dlpack_consume_atomic"
+then.ok = false
+then.error_code = "66011"
+then.category = "invalid_input"
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.dlpack-foreign-negative-stride-with-byte-offset]
+at = ["unit"]
+writes = []
+when.operation = "dlpack_foreign_neg_offset"
+when.samples = [0.0, 10.0, 20.0, 30.0]
+when.int_arg = 24
+then.ok = true
+then.error_code = ""
+then.text_output = "30,20,10,0"
+
+[cases.dlpack-foreign-null-strides-and-offset-bounds]
+at = ["unit"]
+writes = []
+when.operation = "dlpack_foreign_null_strides"
+when.samples = [99.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+when.int_arg = 8
+then.ok = true
+then.error_code = ""
+then.text_output = "short6=66006|ok7=1,2,3,4,5,6|contig=true"
+
+[cases.dlpack-unaligned-byte-offset-rejected]
+at = ["unit"]
+writes = []
+when.operation = "dlpack_unaligned_offset"
+when.int_arg = 3
+then.ok = false
+then.error_code = "66017"
+then.category = "invalid_input"
+
+[cases.dlpack-non-cpu-device-rejected]
+at = ["unit"]
+writes = []
+when.operation = "dlpack_non_cpu"
+then.ok = false
+then.error_code = "66012"
+then.category = "unsupported"
+
+[cases.dlpack-unsupported-major-version-rejected]
+at = ["unit"]
+writes = []
+when.operation = "dlpack_bad_version"
+when.int_arg = 2
+then.ok = false
+then.error_code = "66018"
+then.category = "unsupported"
+
+[approval]
+behavior_ref = "dr2b:c27a1ce477a5"
+assurance_ref = "dr2a:85349069f48e"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T17:16:37Z

@@ -1,0 +1,115 @@
+drift = "0.3"
+id = "tensor-quantized-packed"
+intent = "Verify reproducible v1 q8_0_v1 and q4_0_v1 PackedWeights golden wire layout and CRC32C checksums, corruption/scale/padding rejection, exact signed i32/i64/saturating QuantizedDot endpoints, affine u8 wide products, packed dot products, and error-atomic packed GEMV."
+
+[use]
+profile = "tensor-api@1"
+
+[scope]
+surface = "tensor.quantized.packed"
+writes = ["out"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["quantized/pack.v", "quantized/dot.v", "quantized/quantized_laws_test.v"]
+
+[cases.pack-q8-0-golden-wire-and-crc32c]
+at = ["unit"]
+writes = []
+when.operation = "pack_q8_0_golden"
+when.samples = [1.0, -2.0, 0.5, 0.0, 4.0]
+when.int_arg = 4
+then.ok = true
+then.error_code = ""
+then.int_output = 44
+then.int_secondary = 2
+then.text_output = "ver=1|crc=0x93bfde99|rt_crc=0x93bfde99"
+
+[cases.pack-q4-0-golden-nibble-wire-and-crc32c]
+at = ["unit"]
+writes = []
+when.operation = "pack_q4_0_golden"
+when.samples = [0.0, 7.0, -7.0, 3.5, 1.0]
+when.int_arg = 4
+then.ok = true
+then.error_code = ""
+then.int_output = 40
+then.int_secondary = 2
+then.text_output = "odd_err=66101|crc=0x58b7ace8|rt_crc=0x58b7ace8|bytes=0xf8,0xc1,0x8f,0x88"
+
+[cases.pack-f32-scale-underflow-and-zero-value-rejected]
+at = ["unit"]
+writes = []
+when.operation = "pack_scale_and_zero"
+then.ok = true
+then.error_code = ""
+then.text_output = "f32_underflow=66102|pw_zero=66108|blk_oob=66112"
+
+[cases.pack-decode-corrupt-header-crc-tail-and-scale]
+at = ["unit"]
+writes = []
+when.operation = "pack_decode_errors"
+then.ok = true
+then.error_code = ""
+then.text_output = "magic=66109|crc=66109|trunc=66109|trail=66109|ver=66110|fmt=66110|bad_scale=66102|bad_pad=66109"
+
+[cases.dot-i8-exact-i32-endpoints-and-overflow]
+at = ["unit"]
+writes = []
+when.operation = "dot_i8_endpoints"
+then.ok = true
+then.error_code = ""
+then.text_output = "max_ok=2147483647|max_ovf=66107|min_ok=-2147483648|min_ovf=66107|i64_hi=2147483648|i64_lo=-2147483649"
+
+[cases.dot-i8-saturating-i32-stepwise-and-count]
+at = ["unit"]
+writes = []
+when.operation = "dot_i8_saturating"
+then.ok = true
+then.error_code = ""
+then.text_output = "sat_pos=2147483647:1|sat_neg=-2147483648:1"
+
+[cases.dot-quantized-affine-u8-and-wide-product]
+at = ["unit"]
+writes = []
+when.operation = "dot_quantized_affine"
+then.ok = true
+then.error_code = ""
+then.text_output = "raw=5|val=0.125|u8_wide=65025|mismatch=66105"
+
+[cases.dot-packed-f64-and-quantized-matches-unpack]
+at = ["unit"]
+writes = []
+when.operation = "dot_packed_both"
+when.samples = [1.0, -2.0, 0.5, 0.0, 4.0]
+when.samples_b = [2.0, 1.0, -1.0, 3.0, 0.5]
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "nan_err=66106"
+
+[cases.gemv-packed-f64-q8-and-q4-success]
+at = ["unit"]
+writes = ["out"]
+when.operation = "gemv_packed_success"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.gemv-packed-late-overflow-error-atomic]
+at = ["unit"]
+writes = []
+when.operation = "gemv_packed_atomic_err"
+then.ok = false
+then.error_code = "66106"
+then.category = "invalid_input"
+then.text_output = "nan=66106:9,9|late_ovf=66106:9,9"
+
+[approval]
+behavior_ref = "dr2b:7aae12188632"
+assurance_ref = "dr2a:2de47df66d0c"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T17:16:37Z

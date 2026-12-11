@@ -1,0 +1,136 @@
+drift = "0.3"
+id = "tensor-core"
+intent = "Verify Shape checked product and NumPy broadcasting, zero-value and negative-dimension fail-closed handling, signed/negative-stride TensorLayout bounds, transpose/slice/flip/reshape_view semantics, mutable self-overlap rejection, scalar/zero-sized/aligned Tensor lifecycle, Budget enforcement, and error-atomic view copy overlap."
+
+[use]
+profile = "tensor-api@1"
+
+[scope]
+surface = "tensor.core"
+writes = ["out", "budget"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["tensor.v", "shape.v", "layout.v", "view.v", "tensor_test.v", "tensor_laws_test.v"]
+
+[cases.shape-broadcast-numpy-compatible]
+at = ["unit"]
+writes = []
+when.operation = "shape_broadcast"
+when.samples = [2, 1, 4]
+when.samples_b = [3, 4]
+then.ok = true
+then.error_code = ""
+then.text_output = "2,3,4"
+
+[cases.shape-broadcast-zero-dim-compatible]
+at = ["unit"]
+writes = []
+when.operation = "shape_broadcast"
+when.samples = [0, 1]
+when.samples_b = [1, 4]
+then.ok = true
+then.error_code = ""
+then.text_output = "0,4"
+
+[cases.shape-broadcast-incompatible-rejected]
+at = ["unit"]
+writes = []
+when.operation = "shape_broadcast"
+when.samples = [2, 3]
+when.samples_b = [4, 3]
+then.ok = false
+then.error_code = "66004"
+then.category = "invalid_input"
+
+[cases.shape-product-overflow-rejected]
+at = ["unit"]
+writes = []
+when.operation = "shape_overflow"
+when.int_input = 10000000000
+when.int_arg = 10000000000
+then.ok = false
+then.error_code = "66003"
+then.category = "invalid_input"
+
+[cases.shape-zero-value-and-invalid-dims-rejected]
+at = ["unit"]
+writes = []
+when.operation = "shape_invalid_and_zero"
+then.ok = false
+then.error_code = "66008"
+then.category = "invalid_input"
+then.text_output = "neg=66002|rank17=66002|zero_empty=true"
+
+[cases.layout-negative-stride-flip-and-oob]
+at = ["unit"]
+writes = []
+when.operation = "layout_negative_stride"
+when.samples = [10.0, 20.0, 30.0, 40.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "40,30,20,10|c=false|min=0|max=3|oob=66006"
+
+[cases.layout-transpose-slice-and-invalid-axes]
+at = ["unit"]
+writes = []
+when.operation = "layout_transpose_and_slice"
+when.samples = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "tr=1,4,2,5,3,6|sl=1,3|dup=66005|oob=66005"
+
+[cases.view-reshape-coalesced-and-transposed-rejected]
+at = ["unit"]
+writes = []
+when.operation = "view_reshape"
+when.samples = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "contig=1,2,3,4,5,6|flipped=6,5,4,3,2,1|tr_err=66007|copy=1,4,2,5,3,6"
+
+[cases.view-mutable-self-overlap-and-hierarchical-accept]
+at = ["unit"]
+writes = []
+when.operation = "mut_view_self_overlap"
+when.samples = [10.0, 20.0, 30.0, 40.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "bcast=66009|noninj=66009|flip_mut=40,30,20,10"
+
+[cases.tensor-scalar-empty-aligned-and-destroy]
+at = ["unit"]
+writes = []
+when.operation = "tensor_lifecycle_aligned"
+when.int_arg = 64
+then.ok = true
+then.error_code = ""
+then.text_output = "scalar_rank=0|scalar_numel=1|empty_numel=0|aligned=true|bad_align=66017|after_destroy=66008"
+
+[cases.tensor-budget-limit-exceeded-zero-alloc]
+at = ["unit"]
+writes = []
+when.operation = "tensor_budget_limit"
+when.int_limit = 64
+when.int_arg = 16
+then.ok = false
+then.error_code = "66015"
+then.category = "limit_exceeded"
+then.int_output = 0
+
+[cases.view-copy-into-overlap-forbid-atomic]
+at = ["unit"]
+writes = []
+when.operation = "view_copy_overlap"
+when.samples = [10.0, 20.0, 30.0, 40.0]
+then.ok = false
+then.error_code = "66009"
+then.category = "conflict"
+then.text_output = "10,20,30,40"
+
+[approval]
+behavior_ref = "dr2b:e47ca86b9ee9"
+assurance_ref = "dr2a:73831cd80a1f"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T17:16:37Z

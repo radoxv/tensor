@@ -1,0 +1,119 @@
+drift = "0.3"
+id = "tensor-quantized"
+intent = "Verify positive finite Scale and reciprocal invariant, zero-point domain, fail-closed unset/propagate/zero-value policies, exact division/rounding for symmetric i8 and affine u8 per-tensor and per-channel quantization, error-atomic dequantize_into, and measured-error calibration with explicit min_scale floor."
+
+[use]
+profile = "tensor-api@1"
+
+[scope]
+surface = "tensor.quantized"
+writes = ["out"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["quantized/quantized.v", "quantized/calibration.v", "quantized/quantized_test.v"]
+
+[cases.scale-positive-finite-and-reciprocal-enforced]
+at = ["unit"]
+writes = []
+when.operation = "scale_validation"
+then.ok = true
+then.error_code = ""
+then.text_output = "zero=66102|neg=66102|nan=66102|inf=66102|denorm=66102|sym_zp=66103|u8_zp=66103"
+
+[cases.quantized-unset-propagate-and-zero-value-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "unset_and_zero_value"
+then.ok = true
+then.error_code = ""
+then.text_output = "scheme=66101|propagate=66101|scale=66108|params=66108|qt=66108"
+
+[cases.quantize-rounding-modes-positive-and-negative-halves]
+at = ["unit"]
+writes = []
+when.operation = "quantize_rounding_halves"
+when.samples = [1.5, 2.5, -1.5, -2.5]
+when.float_input = 1.0
+then.ok = true
+then.error_code = ""
+then.text_output = "even=2,2,-2,-2|away=2,3,-2,-3|trunc=1,2,-1,-2"
+
+[cases.quantize-affine-u8-and-nan-rejected]
+at = ["unit"]
+writes = []
+when.operation = "quantize_affine_u8"
+when.samples = [0.0, 0.5, 1.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "u8=0,128,255|nan=66106|oob_deq=66112"
+
+[cases.quantize-per-channel-axis-scaling-and-mismatch]
+at = ["unit"]
+writes = []
+when.operation = "quantize_per_channel"
+when.samples = [1.0, 2.0, 2.0, 4.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "ax0=2,4,2,4|ch_mismatch=66104|scheme_mismatch=66101"
+
+[cases.dequantize-into-shape-mismatch-atomic]
+at = ["unit"]
+writes = []
+when.operation = "dequantize_mismatch_atomic"
+then.ok = false
+then.error_code = "66105"
+then.category = "invalid_input"
+then.text_output = "9,9,9,9"
+
+[cases.calibration-absmax-and-constant-affine-exact]
+at = ["unit"]
+writes = []
+when.operation = "calibration_absmax_minmax"
+when.samples = [-2.0, 0.0, 4.0]
+when.samples_b = [5.0, 5.0, 5.0]
+then.ok = true
+then.error_code = ""
+then.float_output = 0.031496062992125984
+then.float_secondary = 0.015748031496062992
+then.int_output = 0
+then.text_output = "const_zp=0|const_err=0"
+
+[cases.calibration-percentile-clips-outliers]
+at = ["unit"]
+writes = []
+when.operation = "calibration_percentile"
+when.samples = [0.0, 1.0, 2.0, 3.0, 100.0]
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+
+[cases.calibration-mse-grid-and-invalid-configs]
+at = ["unit"]
+writes = []
+when.operation = "calibration_mse_and_errors"
+when.samples = [-1.0, -0.5, 0.0, 0.5, 1.0, 10.0]
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "empty=66111|bad_pct=66111|bad_grid=66111"
+
+[cases.calibration-all-zero-uses-explicit-min-scale]
+at = ["unit"]
+writes = []
+when.operation = "calibration_all_zero"
+when.samples = [0.0, 0.0, 0.0]
+when.float_input = 0.001
+then.ok = true
+then.error_code = ""
+then.float_output = 0.001
+then.float_secondary = 0.0
+then.text_output = "zero_floor_err=66102"
+
+[approval]
+behavior_ref = "dr2b:33bae1f59d02"
+assurance_ref = "dr2a:aaaf17f54e73"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T17:16:37Z
