@@ -93,8 +93,8 @@ packing, quantized dot/GEMV), both verified leak-free with `make lsan`.
 
 ## Scope & Limits
 
-- **CPU execution only in `v0.1.0`:** non-CPU `DeviceType` tags (`.cuda`, `.vulkan`, `.metal`, `.rocm`, `.opencl`, `.webgpu`) exist as typed DLPack descriptors; CPU compute rejects them with `err_unsupported_device`.
-- **64-bit little-endian DLPack ABI:** `DLManagedTensorVersioned` layouts are verified on Linux x86-64 and Windows x64; 32-bit C-ABI targets are unsupported in `v0.1.0`.
+- **CPU execution only in `v0.1.1`:** non-CPU `DeviceType` tags (`.cuda`, `.vulkan`, `.metal`, `.rocm`, `.opencl`, `.webgpu`) exist as typed DLPack descriptors; CPU compute rejects them with `err_unsupported_device`.
+- **64-bit little-endian DLPack ABI:** `DLManagedTensorVersioned` layouts are verified on Linux x86-64 and Windows x64; 32-bit C-ABI targets are unsupported in `v0.1.1`.
 - **Runtime view lifetimes:** V has no compile-time borrow checker; view lifetimes and single-owner `destroy()` are runtime contracts checked by tests and sanitizers.
 
 ## Documentation

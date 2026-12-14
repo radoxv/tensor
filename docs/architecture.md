@@ -95,6 +95,6 @@ DRIFT or testing frameworks.
    `TensorMutView[T]` never allocate on view transformations (`transpose`,
    `slice_axis`, `flip_axis`, `broadcast_to`, `reshape_view`) and require no
    `destroy()`.
-3. **CPU-only compute in `v0.1.0`:** Non-CPU device descriptors are preserved
+3. **CPU-only compute in `v0.1.1`:** Non-CPU device descriptors are preserved
    for DLPack metadata interoperability only; CPU compute and allocation fail
    closed on non-CPU devices.
