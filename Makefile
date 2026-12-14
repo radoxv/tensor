@@ -81,7 +81,7 @@ drift-check:
 	@test -n '$(DRIFT)' || { echo 'drift not found in PATH' >&2; exit 2; }
 	'$(DRIFT)' check .drift
 
-drift-gate: vmod-shim
+drift-gate: vmod-shim bridge-provenance
 	@test -n '$(DRIFT)' || { echo 'drift not found in PATH' >&2; exit 2; }
 	@rm -rf .build/events .build/mut-events .build/resolved
 	@mkdir -p .build/resolved .build/events .build/mut-events

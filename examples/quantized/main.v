@@ -75,7 +75,7 @@ fn run_example() ! {
 	w_len := wire.len()
 	q4_b := pw4.block_count()
 	unsafe {
-		C.printf(c'tensor 0.1.0 quantized pack v%u: rmse=%.6f dot=%.6f gemv0=%.6f wire=%d q4_blocks=%llu\n',
+		C.printf(c'tensor 0.1.1 quantized pack v%u: rmse=%.6f dot=%.6f gemv0=%.6f wire=%d q4_blocks=%llu\n',
 			u32(quantized.pack_format_version), rep.rmse, dot_res.value, gemv0, w_len,
 			q4_b)
 	}
