@@ -134,7 +134,7 @@ then.bool_secondary = true
 then.text_output = "u8_zp=128:7|i8_zp=0:7|trunc_err=0"
 
 [approval]
-behavior_ref = "dr2b:33bae1f59d02"
+behavior_ref = "dr2b:57c890ffe3e3"
 assurance_ref = "dr2a:aaaf17f54e73"
 by = "Lukasz Radkiewicz"
-at = 2026-12-11T17:16:37Z
+at = 2026-12-16T15:06:09Z
