@@ -20,8 +20,12 @@ waiver.
 ## Current Contract Status
 
 `.drift/config.toml` and all 5 contracts in `.drift/contracts/tensor-*.toml`
-(52 cases total) are owner-approved under schema `0.3` and verified locally via
-`make drift-check` and `make drift-gate` against the vendored MIT V bridge in
-`tools/drift/bridges/drift_v/` (`make bridge-provenance`). Protected upstream
+(55 cases total) use schema `0.3` with the vendored MIT V bridge in
+`tools/drift/bridges/drift_v/` (`make bridge-provenance`). Three unchanged
+contracts (`tensor-core`, `tensor-ops`, `tensor-dlpack`) remain owner-approved
+and green; the two updated `v0.2.0` contracts (`tensor-quantized`,
+`tensor-quantized-packed`) have all bound proof tests passing locally under both
+TCC (`make drift-gate`) and GCC AVX2 (`make drift-gate-gcc`) and await explicit
+owner `drift approve` before release qualification. Protected upstream
 CI workflows and owner-authenticated CLI digests (`tools/drift/cli.sha256`)
 remain governed by `docs/governance.md`.

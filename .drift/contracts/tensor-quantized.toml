@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "tensor-quantized"
-intent = "Verify positive finite Scale and reciprocal invariant, zero-point domain, fail-closed unset/propagate/zero-value policies, exact division/rounding for symmetric i8 and affine u8 per-tensor and per-channel quantization, error-atomic dequantize_into, and measured-error calibration with explicit min_scale floor."
+intent = "Verify positive finite Scale and reciprocal invariant, zero-point domain, fail-closed unset/propagate/zero-value policies, exact division/rounding for symmetric i8 and affine u8 per-tensor and per-channel quantization, error-atomic dequantize_into, and measured-error calibration (including bounded-bin histogram MSE and KL-divergence clipping) with explicit min_scale floor."
 
 [use]
 profile = "tensor-api@1"
@@ -111,6 +111,27 @@ then.error_code = ""
 then.float_output = 0.001
 then.float_secondary = 0.0
 then.text_output = "zero_floor_err=66102"
+
+[cases.calibration-histogram-mse-and-kl-validation]
+at = ["unit"]
+writes = []
+when.operation = "calibration_histogram_mse_kl"
+when.samples = [-1.0, -0.5, 0.0, 0.5, 1.0, 10.0]
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "bad_mse_bins=66111|bad_kl_bins=66111|bad_grid=66111|nan=66106|empty=66111|zero_scale=0.001|const_err=0|tie=2"
+
+[cases.calibration-histogram-closed-form-oracles]
+at = ["unit"]
+writes = []
+when.operation = "calibration_histogram_closed_form"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "u8_zp=128:7|i8_zp=0:7|trunc_err=0"
 
 [approval]
 behavior_ref = "dr2b:33bae1f59d02"

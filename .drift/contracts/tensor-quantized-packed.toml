@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "tensor-quantized-packed"
-intent = "Verify reproducible v1 q8_0_v1 and q4_0_v1 PackedWeights golden wire layout and CRC32C checksums, corruption/scale/padding rejection, exact signed i32/i64/saturating QuantizedDot endpoints, affine u8 wide products, packed dot products, and error-atomic packed GEMV."
+intent = "Verify reproducible v1 q8_0_v1 and q4_0_v1 PackedWeights golden wire layout and CRC32C checksums, corruption/scale/padding rejection, exact widening signed i32/i64/saturating QuantizedDot endpoints, prefix-overflow preservation, contiguous/strided i8 view dots, affine u8 wide products, packed dot products, and error-atomic packed GEMV."
 
 [use]
 profile = "tensor-api@1"
@@ -12,7 +12,10 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["quantized/pack.v", "quantized/dot.v", "quantized/quantized_laws_test.v"]
+code = [
+  "quantized/pack.v", "quantized/dot.v", "quantized/dot_i8_simd.h",
+  "quantized/quantized_laws_test.v",
+]
 
 [cases.pack-q8-0-golden-wire-and-crc32c]
 at = ["unit"]
@@ -107,6 +110,16 @@ then.ok = false
 then.error_code = "66106"
 then.category = "invalid_input"
 then.text_output = "nan=66106:9,9|late_ovf=66106:9,9"
+
+[cases.dot-i8-widening-prefix-overflow-and-views]
+at = ["unit"]
+writes = []
+when.operation = "dot_i8_widening_and_views"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "big64=3276800000|pos_pref=66107|neg_pref=66107|sat_neg=-2147319808:1|unset=66101|uninit=66108|rank=66104|mismatch=66105"
 
 [approval]
 behavior_ref = "dr2b:7aae12188632"

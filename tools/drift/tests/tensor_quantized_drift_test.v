@@ -62,6 +62,7 @@ fn run_tensor_quantized_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	mut float_out := 0.0
 	mut float_sec := 0.0
 	mut bool_out := false
+	mut bool_sec := false
 	mut text_out := ''
 	mut observed_writes := []string{}
 	mut check_frame_needed := true
@@ -446,6 +447,236 @@ fn run_tensor_quantized_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			text_out = 'zero_floor_err=${c_floor}'
 			unsafe { c_floor.free() }
 		}
+		'calibration_histogram_mse_kl' {
+			samples := decode_f64_samples_q(ctx.when_any(case_id, 'samples')!)!
+			defer {
+				unsafe { samples.free() }
+			}
+			sch_sym := quantized.symmetric_i8_scheme(.nearest_even, .reject)!
+			sch_u8 := quantized.affine_u8_scheme(.nearest_even, .reject)!
+			_, rep_abs := quantized.calibrate_f64(samples, quantized.CalibrationConfig{
+				method:    .absmax
+				scheme:    sch_sym
+				min_scale: 0.001
+			})!
+			_, rep_hm := quantized.calibrate_f64(samples, quantized.CalibrationConfig{
+				method:     .histogram_mse
+				scheme:     sch_sym
+				min_scale:  0.001
+				grid_steps: 32
+				num_bins:   64
+			})!
+			s_tie := [253.0, 254.0]
+			s_win := [253.0, 253.0, 254.0]
+			defer {
+				unsafe {
+					s_tie.free()
+					s_win.free()
+				}
+			}
+			sc_tie, _ := quantized.calibrate_f64(s_tie, quantized.CalibrationConfig{
+				method:     .histogram_mse
+				scheme:     sch_sym
+				min_scale:  0.001
+				grid_steps: 128
+				num_bins:   256
+			})!
+			sc_win, _ := quantized.calibrate_f64(s_win, quantized.CalibrationConfig{
+				method:     .histogram_mse
+				scheme:     sch_sym
+				min_scale:  0.001
+				grid_steps: 128
+				num_bins:   256
+			})!
+			bool_out = rep_hm.mse <= rep_abs.mse && sc_win.value() < sc_tie.value()
+
+			// Deterministic non-uniform peaked body in [-3, 3] + 1 extreme outlier at 20.0 -> KL clips outlier
+			mut kl_s := []f64{len: 1025}
+			defer {
+				unsafe { kl_s.free() }
+			}
+			for i in 0 .. 1024 {
+				u := -1.0 + 2.0 * f64(i) / 1023.0
+				kl_s[i] = 3.0 * u * u * u
+			}
+			kl_s[1024] = 20.0
+			sc_kl_abs, _ := quantized.calibrate_f64(kl_s, quantized.CalibrationConfig{
+				method:    .absmax
+				scheme:    sch_sym
+				min_scale: 0.001
+			})!
+			sc_kl, rep_kl := quantized.calibrate_f64(kl_s, quantized.CalibrationConfig{
+				method:     .histogram_kl
+				scheme:     sch_sym
+				min_scale:  0.001
+				grid_steps: 128
+				num_bins:   2048
+			})!
+			bool_sec = sc_kl.is_valid() && math.is_finite(rep_kl.mse)
+				&& sc_kl.value() < sc_kl_abs.value() * 0.5
+
+			c_bad_mse := if _, _ := quantized.calibrate_f64(samples, quantized.CalibrationConfig{
+				method:     .histogram_mse
+				scheme:     sch_sym
+				min_scale:  0.001
+				grid_steps: 16
+				num_bins:   15
+			})
+			{
+				''
+			} else {
+				err_code_str(err)
+			}
+			c_bad_kl := if _, _ := quantized.calibrate_f64(samples, quantized.CalibrationConfig{
+				method:     .histogram_kl
+				scheme:     sch_sym
+				min_scale:  0.001
+				grid_steps: 16
+				num_bins:   128
+			})
+			{
+				''
+			} else {
+				err_code_str(err)
+			}
+			c_bad_grid := if _, _ := quantized.calibrate_f64(samples, quantized.CalibrationConfig{
+				method:     .histogram_mse
+				scheme:     sch_sym
+				min_scale:  0.001
+				grid_steps: 1
+				num_bins:   64
+			})
+			{
+				''
+			} else {
+				err_code_str(err)
+			}
+			nan_s := [1.0, math.nan(), 2.0]
+			c_nan := if _, _ := quantized.calibrate_f64(nan_s, quantized.CalibrationConfig{
+				method:     .histogram_kl
+				scheme:     sch_sym
+				min_scale:  0.001
+				grid_steps: 16
+				num_bins:   256
+			})
+			{
+				''
+			} else {
+				err_code_str(err)
+			}
+			unsafe { nan_s.free() }
+			empty_s := []f64{}
+			c_empty := if _, _ := quantized.calibrate_f64(empty_s, quantized.CalibrationConfig{
+				method:     .histogram_mse
+				scheme:     sch_sym
+				min_scale:  0.001
+				grid_steps: 16
+				num_bins:   64
+			})
+			{
+				''
+			} else {
+				err_code_str(err)
+			}
+			z_s := [0.0, 0.0, 0.0]
+			c_s := [5.0, 5.0, 5.0]
+			defer {
+				unsafe {
+					z_s.free()
+					c_s.free()
+				}
+			}
+			sc_z, _ := quantized.calibrate_f64(z_s, quantized.CalibrationConfig{
+				method:     .histogram_mse
+				scheme:     sch_sym
+				min_scale:  0.001
+				grid_steps: 16
+				num_bins:   64
+			})!
+			_, rep_c := quantized.calibrate_f64(c_s, quantized.CalibrationConfig{
+				method:     .histogram_kl
+				scheme:     sch_u8
+				min_scale:  0.001
+				grid_steps: 16
+				num_bins:   256
+			})!
+			err_c := if rep_c.max_abs_error == 0.0 { '0' } else { '${rep_c.max_abs_error}' }
+			tie_i := if math.abs(sc_tie.value() - 2.0) < 1e-12 { 2 } else { 0 }
+			text_out = 'bad_mse_bins=${c_bad_mse}|bad_kl_bins=${c_bad_kl}|bad_grid=${c_bad_grid}|nan=${c_nan}|empty=${c_empty}|zero_scale=${sc_z.value()}|const_err=${err_c}|tie=${tie_i}'
+			unsafe {
+				c_bad_mse.free()
+				c_bad_kl.free()
+				c_bad_grid.free()
+				c_nan.free()
+				c_empty.free()
+			}
+		}
+		'calibration_histogram_closed_form' {
+			sch_sym := quantized.symmetric_i8_scheme(.nearest_even, .reject)!
+			sch_trunc := quantized.symmetric_i8_scheme(.trunc, .reject)!
+			sch_u8 := quantized.affine_u8_scheme(.nearest_even, .reject)!
+			sch_i8_aff := quantized.affine_i8_scheme(.nearest_even, .reject)!
+
+			// 1. Scale equivariance on tiny inputs [253, 253, 254] * 2^-600
+			pow_tiny := math.ldexp(1.0, -600)
+			tiny_eq := [253.0 * pow_tiny, 253.0 * pow_tiny, 254.0 * pow_tiny]
+			// 2. .trunc bin-mean clamping on [-0.09, 0.09, 0.09]
+			trunc_s := [-0.09, 0.09, 0.09]
+			// 3. Closed-form symmetric KL tie-break [127.5, 256.0] (B=256, G=2)
+			kl_tie := [127.5, 256.0]
+			// 4. Closed-form signed affine KL window (B=512, G=2)
+			kl_aff := [-256.0, -254.5, -254.5, -127.5, 127.5, 254.5, 254.5, 256.0]
+			defer {
+				unsafe {
+					tiny_eq.free()
+					trunc_s.free()
+					kl_tie.free()
+					kl_aff.free()
+				}
+			}
+			sc_teq, _ := quantized.calibrate_f64(tiny_eq, quantized.CalibrationConfig{
+				method:     .histogram_mse
+				scheme:     sch_sym
+				min_scale:  math.ldexp(1.0, -700)
+				grid_steps: 128
+				num_bins:   256
+			})!
+			sc_tr, rep_tr := quantized.calibrate_f64(trunc_s, quantized.CalibrationConfig{
+				method:     .histogram_mse
+				scheme:     sch_trunc
+				min_scale:  1e-6
+				grid_steps: 32
+				num_bins:   64
+			})!
+			sc_kt, _ := quantized.calibrate_f64(kl_tie, quantized.CalibrationConfig{
+				method:     .histogram_kl
+				scheme:     sch_sym
+				min_scale:  0.001
+				grid_steps: 2
+				num_bins:   256
+			})!
+			sc_ku8, rep_ku8 := quantized.calibrate_f64(kl_aff, quantized.CalibrationConfig{
+				method:     .histogram_kl
+				scheme:     sch_u8
+				min_scale:  0.001
+				grid_steps: 2
+				num_bins:   512
+			})!
+			sc_ki8, rep_ki8 := quantized.calibrate_f64(kl_aff, quantized.CalibrationConfig{
+				method:     .histogram_kl
+				scheme:     sch_i8_aff
+				min_scale:  0.001
+				grid_steps: 2
+				num_bins:   512
+			})!
+			bool_out = math.abs(sc_teq.value() - (253.0 * pow_tiny) / 127.0) < 1e-3 * pow_tiny
+				&& math.abs(sc_tr.value() - 0.09 / 127.0) < 1e-15
+			bool_sec = math.abs(sc_kt.value() - 256.0 / 127.0) < 1e-12
+				&& math.abs(sc_ku8.value() - 1.0) < 1e-12
+				&& math.abs(sc_ki8.value() - 1.0) < 1e-12
+			tr_err := if rep_tr.max_abs_error == 0.0 { '0' } else { '${rep_tr.max_abs_error}' }
+			text_out = 'u8_zp=${sc_ku8.zero_point()}:${rep_ku8.clipped_count}|i8_zp=${sc_ki8.zero_point()}:${rep_ki8.clipped_count}|trunc_err=${tr_err}'
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -472,6 +703,7 @@ fn run_tensor_quantized_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	obs_map['float_output'] = json2.Any(float_out)
 	obs_map['float_secondary'] = json2.Any(float_sec)
 	obs_map['bool_output'] = json2.Any(bool_out)
+	obs_map['bool_secondary'] = json2.Any(bool_sec)
 	obs_map['text_output'] = json2.Any(text_out)
 	obs := json2.Any(obs_map).json_str()
 	defer {
@@ -504,6 +736,8 @@ fn test_tensor_quantized_contract() ! {
 		'calibration-percentile-clips-outliers',
 		'calibration-mse-grid-and-invalid-configs',
 		'calibration-all-zero-uses-explicit-min-scale',
+		'calibration-histogram-mse-and-kl-validation',
+		'calibration-histogram-closed-form-oracles',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'tensor-quantized'

@@ -37,7 +37,7 @@ Enforced by `python3 tools/check_imports.py` (`make check-imports`):
 | Module | Allowed runtime imports | Forbidden in production |
 | --- | --- | --- |
 | `tensor` | `base.errors`, `base.resources`, `memory`, `kernels`, `kernels.arith`, `kernels.numeric`, `math`, `sync` | `tensor.quantized`, `drift_v`, `log`, `os`, higher/lateral ecosystem repos |
-| `tensor.quantized` | `tensor`, `base.errors`, `base.resources`, `memory`, `kernels`, `kernels.bits`, `kernels.numeric`, `math`, `math.bits` | `drift_v`, `log`, `os`, higher/lateral ecosystem repos |
+| `tensor.quantized` | `tensor`, `base.errors`, `base.resources`, `memory`, `kernels`, `kernels.bits`, `kernels.cpu`, `kernels.numeric`, `math`, `math.bits` | `drift_v`, `log`, `os`, higher/lateral ecosystem repos |
 
 `tools/drift/tests/` is a separate dev-only test plane importing the vendored
 `drift_v` bridge (`tools/drift/bridges/drift_v/`). No production module imports
@@ -80,10 +80,12 @@ DRIFT or testing frameworks.
   - `quantized/pack.v`: versioned blockwise `PackedWeights` (`q8_0_v1`,
     `q4_0_v1`), little-endian wire encoding/decoding with `TXQW` magic and
     `kernels.bits.crc32c` integrity verification.
-  - `quantized/dot.v`: `AccumPolicy` (`.checked_i32`, `.checked_i64`,
-    `.saturating_i32`), `QuantizedDotResult`, `PackedDotResult`, `dot_i8_raw`,
-    `dot_quantized`, `dot_packed_f64`, `dot_packed_quantized`, and
-    `gemv_packed_into_f64`.
+  - `quantized/dot.v`, `quantized/dot_i8_simd.h`: `AccumPolicy`
+    (`.checked_i32`, `.checked_i64`, `.saturating_i32`), `QuantizedDotResult`,
+    `PackedDotResult`, widening `i8` dot (`dot_i8_raw`, `dot_i8_view`, with
+    runtime-dispatched AVX2 `vpmaddwd` via `kernels.cpu` and auto-vectorizable
+    portable fallback), `dot_quantized`, `dot_packed_f64`,
+    `dot_packed_quantized`, and `gemv_packed_into_f64`.
 
 ## Architectural Boundaries
 
@@ -95,6 +97,6 @@ DRIFT or testing frameworks.
    `TensorMutView[T]` never allocate on view transformations (`transpose`,
    `slice_axis`, `flip_axis`, `broadcast_to`, `reshape_view`) and require no
    `destroy()`.
-3. **CPU-only compute in `v0.1.1`:** Non-CPU device descriptors are preserved
+3. **CPU-only compute in `v0.2.0`:** Non-CPU device descriptors are preserved
    for DLPack metadata interoperability only; CPU compute and allocation fail
    closed on non-CPU devices.

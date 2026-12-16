@@ -651,6 +651,146 @@ fn run_tensor_quantized_packed_case(mut ctx drift_v.DriftContext, case_id string
 			text_out = 'nan=${c_nan}:${s_nan}|late_ovf=${err_code}:${frame_after}'
 			unsafe { c_nan.free() }
 		}
+		'dot_i8_widening_and_views' {
+			// 1. N = 200,000 all -128 -> exact i64 3,276,800,000 (0 i32 wrap)
+			n_big := 200000
+			mut a_big := []i8{len: n_big, init: i8(-128)}
+			mut b_big := []i8{len: n_big, init: i8(-128)}
+			defer {
+				unsafe {
+					a_big.free()
+					b_big.free()
+				}
+			}
+			r_big64 := quantized.dot_i8_raw(a_big, b_big, .checked_i64)!
+
+			// 2. Positive prefix overflow at 131,072 + cancellation -> checked_i32 MUST fail 66107
+			n_pos := 131073
+			mut a_pos := []i8{len: n_pos, init: i8(-128)}
+			mut b_pos := []i8{len: n_pos, init: i8(-128)}
+			defer {
+				unsafe {
+					a_pos.free()
+					b_pos.free()
+				}
+			}
+			a_pos[n_pos - 1] = i8(-1)
+			b_pos[n_pos - 1] = i8(1)
+			c_pos_pref := if _ := quantized.dot_i8_raw(a_pos, b_pos, .checked_i32) {
+				''
+			} else {
+				err_code_qp(err)
+			}
+
+			// 3. Negative prefix overflow at 132,105 + 10x (+16384) cancellation -> checked_i32 fails 66107,
+			//    saturating_i32 returns min_i32 + 163840 = -2147319808 with overflow_count == 1
+			n_neg := 132115
+			mut a_neg := []i8{len: n_neg, init: i8(-128)}
+			mut b_neg := []i8{len: n_neg, init: i8(127)}
+			defer {
+				unsafe {
+					a_neg.free()
+					b_neg.free()
+				}
+			}
+			for k in 132105 .. n_neg {
+				b_neg[k] = i8(-128)
+			}
+			c_neg_pref := if _ := quantized.dot_i8_raw(a_neg, b_neg, .checked_i32) {
+				''
+			} else {
+				err_code_qp(err)
+			}
+			r_sat_neg := quantized.dot_i8_raw(a_neg, b_neg, .saturating_i32)!
+
+			// 4. dot_i8_view parity on contiguous offset-slice, strided, flipped, and broadcast views
+			mut va_d := []i8{len: 97}
+			mut vb_d := []i8{len: 97}
+			defer {
+				unsafe {
+					va_d.free()
+					vb_d.free()
+				}
+			}
+			for i in 0 .. 97 {
+				va_d[i] = if (i & 1) == 0 { i8(-128) } else { i8(127) }
+				vb_d[i] = i8(((i * 53 + 7) % 256) - 128)
+			}
+			mut ta := tensor.from_slice[i8](va_d, tensor.shape_1d(97)!, .row_major)!
+			mut tb := tensor.from_slice[i8](vb_d, tensor.shape_1d(97)!, .row_major)!
+			mut t1 := tensor.full[i8](tensor.shape_1d(1)!, i8(-128), .row_major)!
+			mut t2d := tensor.zeros[i8](tensor.shape_2d(2, 2)!, .row_major)!
+			defer {
+				ta.destroy()
+				tb.destroy()
+				t1.destroy()
+				t2d.destroy()
+			}
+			sa_off := ta.as_view()!.slice_axis(0, 5, 48, 1)!
+			sb_off := tb.as_view()!.slice_axis(0, 11, 54, 1)!
+			r_off := quantized.dot_i8_view(sa_off, sb_off, .checked_i32)!
+			mut ref_off := i64(0)
+			for i in 0 .. 43 {
+				ref_off += i64(va_d[5 + i]) * i64(vb_d[11 + i])
+			}
+			sa_str := ta.as_view()!.slice_axis(0, 1, 61, 2)!
+			sb_str := tb.as_view()!.slice_axis(0, 2, 92, 3)!.flip_axis(0)!
+			r_str := quantized.dot_i8_view(sa_str, sb_str, .checked_i32)!
+			mut ref_str := i64(0)
+			for i in 0 .. 30 {
+				ref_str += i64(va_d[1 + i * 2]) * i64(vb_d[2 + (29 - i) * 3])
+			}
+			bc_a := t1.as_view()!.broadcast_to(tensor.shape_1d(37)!)!
+			bc_b := tb.as_view()!.slice_axis(0, 0, 37, 1)!
+			r_bc := quantized.dot_i8_view(bc_a, bc_b, .checked_i64)!
+			mut ref_bc := i64(0)
+			for i in 0 .. 37 {
+				ref_bc += i64(-128) * i64(vb_d[i])
+			}
+			bool_out = r_off.raw_accum == ref_off && r_str.raw_accum == ref_str
+				&& r_bc.raw_accum == ref_bc
+
+			// 5. Non-multiple-of-32 tail (N=97) exact parity against naive scalar oracle
+			r_tail := quantized.dot_i8_raw(va_d, vb_d, .checked_i32)!
+			mut ref_tail := i64(0)
+			for i in 0 .. 97 {
+				ref_tail += i64(va_d[i]) * i64(vb_d[i])
+			}
+			bool_sec = r_tail.raw_accum == ref_tail && r_tail.overflow_count == 0
+
+			// 6. Fail-closed error paths on dot_i8_view
+			c_unset := if _ := quantized.dot_i8_view(ta.as_view()!, tb.as_view()!, .unset) {
+				''
+			} else {
+				err_code_qp(err)
+			}
+			c_uninit := if _ := quantized.dot_i8_view(tensor.TensorView[i8]{}, tb.as_view()!,
+				.checked_i32)
+			{
+				''
+			} else {
+				err_code_qp(err)
+			}
+			c_rank := if _ := quantized.dot_i8_view(t2d.as_view()!, t2d.as_view()!, .checked_i32) {
+				''
+			} else {
+				err_code_qp(err)
+			}
+			c_mis := if _ := quantized.dot_i8_view(sa_off, tb.as_view()!, .checked_i32) {
+				''
+			} else {
+				err_code_qp(err)
+			}
+			text_out = 'big64=${r_big64.raw_accum}|pos_pref=${c_pos_pref}|neg_pref=${c_neg_pref}|sat_neg=${r_sat_neg.raw_accum}:${r_sat_neg.overflow_count}|unset=${c_unset}|uninit=${c_uninit}|rank=${c_rank}|mismatch=${c_mis}'
+			unsafe {
+				c_pos_pref.free()
+				c_neg_pref.free()
+				c_unset.free()
+				c_uninit.free()
+				c_rank.free()
+				c_mis.free()
+			}
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -709,6 +849,7 @@ fn test_tensor_quantized_packed_contract() ! {
 		'dot-packed-f64-and-quantized-matches-unpack',
 		'gemv-packed-f64-q8-and-q4-success',
 		'gemv-packed-late-overflow-error-atomic',
+		'dot-i8-widening-prefix-overflow-and-views',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'tensor-quantized-packed'
