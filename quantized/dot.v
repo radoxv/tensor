@@ -2,11 +2,24 @@ module quantized
 
 import base.errors
 import kernels
+import kernels.cpu
 import kernels.numeric
 import math
 import math.bits as mbits
 import memory
 import tensor
+
+#include "@DIR/dot_i8_simd.h"
+
+fn C.tensor_quantized_dot_i8_avx2(a &i8, b &i8, n u64) i64
+
+const dot_i8_simd_mask_avx2 = cpu.feature_bit(.avx) | cpu.feature_bit(.avx2)
+const dot_i8_max_prod = i64(16384)
+const dot_i8_block_elems = u64(65536)
+const dot_i8_simd_min_elems = u64(16)
+const dot_i8_cert_min_elems = u64(32)
+const dot_i8_scalar_margin = i64(dot_i8_cert_min_elems) * dot_i8_max_prod
+const dot_i8_max_safe_i64_elems = u64(max_i64 / dot_i8_max_prod)
 
 // AccumPolicy controls signed integer accumulator width and overflow behavior in quantized dot products.
 // Zero value .unset fails closed.
@@ -68,19 +81,236 @@ fn checked_add_i64_policy(acc i64, prod i64, accum AccumPolicy) !(i64, u64) {
 	}
 }
 
-// dot_i8_raw computes the exact or saturating integer dot product sum(a[i] * b[i]) under AccumPolicy.
-// Returns QuantizedDotResult with value = f64(raw_accum) and observable overflow_count under .saturating_i32.
-pub fn dot_i8_raw(a []i8, b []i8, accum AccumPolicy) !QuantizedDotResult {
+// dot_i8_block_portable computes the exact widening i8 x i8 -> i64 inner product in blocks of
+// at most 65536 elements (|block_sum| <= 65536 * 16384 = 2^30 << max_i32, zero signed i32 UB).
+fn dot_i8_block_portable(a &i8, b &i8, n u64) i64 {
+	mut total := i64(0)
+	mut i := u64(0)
+	for i < n {
+		rem := n - i
+		blk := if rem < dot_i8_block_elems { rem } else { dot_i8_block_elems }
+		end := i + blk
+		mut s := i32(0)
+		for j := i; j < end; j++ {
+			s += i32(unsafe { a[j] }) * i32(unsafe { b[j] })
+		}
+		total += i64(s)
+		i = end
+	}
+	return total
+}
+
+@[inline]
+fn dot_i8_block_dispatch(a &i8, b &i8, n u64, use_avx2 bool) i64 {
+	if use_avx2 && n >= dot_i8_simd_min_elems {
+		return unsafe { C.tensor_quantized_dot_i8_avx2(a, b, n) }
+	}
+	return dot_i8_block_portable(a, b, n)
+}
+
+fn dot_i8_ptrs_with_mask(a &i8, b &i8, n u64, accum AccumPolicy, mask u64) !QuantizedDotResult {
+	if accum == .unset {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset accum policy')
+	}
+	if n == 0 {
+		return QuantizedDotResult{
+			raw_accum:      0
+			value:          0.0
+			overflow_count: 0
+		}
+	}
+	use_avx2 := (mask & dot_i8_simd_mask_avx2) == dot_i8_simd_mask_avx2
+	match accum {
+		.checked_i64 {
+			if n <= dot_i8_max_safe_i64_elems {
+				acc := dot_i8_block_dispatch(a, b, n, use_avx2)
+				return QuantizedDotResult{
+					raw_accum:      acc
+					value:          f64(acc)
+					overflow_count: 0
+				}
+			}
+			mut acc := i64(0)
+			for i := u64(0); i < n; i++ {
+				prod := i64(unsafe { a[i] }) * i64(unsafe { b[i] })
+				next_acc, _ := checked_add_i64_policy(acc, prod, .checked_i64)!
+				acc = next_acc
+			}
+			return QuantizedDotResult{
+				raw_accum:      acc
+				value:          f64(acc)
+				overflow_count: 0
+			}
+		}
+		.checked_i32 {
+			// Prefix-safe certificate: every product lies in [-16256, +16384], so for any
+			// chunk of length L <= min(max_i32 - acc, acc - min_i32) / 16384, EVERY intermediate
+			// prefix stays within [min_i32, max_i32]. Near the boundary we drop to
+			// exact element-wise scalar prefix checking so cancellation never masks overflow.
+			mut acc := i64(0)
+			mut i := u64(0)
+			hi_safe := i64(max_i32) - dot_i8_scalar_margin
+			lo_safe := i64(min_i32) + dot_i8_scalar_margin
+			for i < n {
+				if acc > hi_safe || acc < lo_safe {
+					for i < n && (acc > hi_safe || acc < lo_safe) {
+						prod := i64(unsafe { a[i] }) * i64(unsafe { b[i] })
+						sum := acc + prod
+						if sum > i64(max_i32) || sum < i64(min_i32) {
+							return errors.new_literal(err_overflow, .invalid_input, 'i32 accumulator overflow')
+						}
+						acc = sum
+						i++
+					}
+					continue
+				}
+				pos_headroom := i64(max_i32) - acc
+				neg_headroom := acc - i64(min_i32)
+				min_headroom := if pos_headroom < neg_headroom {
+					pos_headroom
+				} else {
+					neg_headroom
+				}
+				safe_elems := u64(min_headroom / dot_i8_max_prod)
+				rem := n - i
+				mut chunk := if rem < dot_i8_block_elems { rem } else { dot_i8_block_elems }
+				if safe_elems < chunk {
+					chunk = safe_elems
+				}
+				acc += dot_i8_block_dispatch(unsafe { a + i }, unsafe { b + i }, chunk,
+					use_avx2)
+				i += chunk
+			}
+			return QuantizedDotResult{
+				raw_accum:      acc
+				value:          f64(acc)
+				overflow_count: 0
+			}
+		}
+		.saturating_i32 {
+			// Same prefix-safe certificate: inside any certified chunk of length L <= safe_elems,
+			// every intermediate prefix stays within [min_i32, max_i32], so clamping events are provably 0.
+			// Near either endpoint we step element-by-element to count every clamp exactly.
+			mut acc := i64(0)
+			mut ovf := u64(0)
+			mut i := u64(0)
+			hi_safe := i64(max_i32) - dot_i8_scalar_margin
+			lo_safe := i64(min_i32) + dot_i8_scalar_margin
+			for i < n {
+				if acc > hi_safe || acc < lo_safe {
+					for i < n && (acc > hi_safe || acc < lo_safe) {
+						prod := i64(unsafe { a[i] }) * i64(unsafe { b[i] })
+						sum := acc + prod
+						if sum > i64(max_i32) {
+							acc = i64(max_i32)
+							ovf++
+						} else if sum < i64(min_i32) {
+							acc = i64(min_i32)
+							ovf++
+						} else {
+							acc = sum
+						}
+						i++
+					}
+					continue
+				}
+				pos_headroom := i64(max_i32) - acc
+				neg_headroom := acc - i64(min_i32)
+				min_headroom := if pos_headroom < neg_headroom {
+					pos_headroom
+				} else {
+					neg_headroom
+				}
+				safe_elems := u64(min_headroom / dot_i8_max_prod)
+				rem := n - i
+				mut chunk := if rem < dot_i8_block_elems { rem } else { dot_i8_block_elems }
+				if safe_elems < chunk {
+					chunk = safe_elems
+				}
+				acc += dot_i8_block_dispatch(unsafe { a + i }, unsafe { b + i }, chunk,
+					use_avx2)
+				i += chunk
+			}
+			return QuantizedDotResult{
+				raw_accum:      acc
+				value:          f64(acc)
+				overflow_count: ovf
+			}
+		}
+		.unset {
+			return errors.new_literal(err_invalid_policy, .invalid_input, 'unset accum policy')
+		}
+	}
+}
+
+fn dot_i8_raw_with_mask(a []i8, b []i8, accum AccumPolicy, mask u64) !QuantizedDotResult {
 	if accum == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset accum policy')
 	}
 	if a.len != b.len {
 		return errors.new_literal(err_shape_mismatch, .invalid_input, 'slice length mismatch in dot_i8_raw')
 	}
+	if a.len == 0 {
+		return QuantizedDotResult{
+			raw_accum:      0
+			value:          0.0
+			overflow_count: 0
+		}
+	}
+	return dot_i8_ptrs_with_mask(unsafe { &a[0] }, unsafe { &b[0] }, u64(a.len), accum, mask)
+}
+
+// dot_i8_raw computes the exact or saturating integer dot product sum(a[i] * b[i]) under AccumPolicy.
+// Uses widening block accumulation (AVX2 vpmaddwd when host-verified, auto-vectorizable portable
+// fallback otherwise) with prefix-safe i32 certificates and exact stepwise fallback near endpoints.
+pub fn dot_i8_raw(a []i8, b []i8, accum AccumPolicy) !QuantizedDotResult {
+	return dot_i8_raw_with_mask(a, b, accum, cpu.host_dispatch_mask())
+}
+
+// dot_i8_view computes the exact or saturating integer dot product of two rank-1 CPU TensorView[i8].
+// Contiguous views (including sliced offsets) take the widening SIMD/block fast path; strided,
+// flipped, and zero-stride broadcast views preserve identical AccumPolicy prefix semantics.
+pub fn dot_i8_view(a tensor.TensorView[i8], b tensor.TensorView[i8], accum AccumPolicy) !QuantizedDotResult {
+	return dot_i8_view_with_mask(a, b, accum, cpu.host_dispatch_mask())
+}
+
+fn dot_i8_view_with_mask(a tensor.TensorView[i8], b tensor.TensorView[i8], accum AccumPolicy, mask u64) !QuantizedDotResult {
+	if accum == .unset {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset accum policy')
+	}
+	if !a.is_valid() || !b.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized i8 tensor view')
+	}
+	if !a.device().is_cpu() || !b.device().is_cpu() {
+		return errors.new_literal(err_invalid_policy, .unsupported, 'non-CPU view unsupported in dot_i8_view')
+	}
+	if a.rank() != 1 || b.rank() != 1 {
+		return errors.new_literal(err_invalid_shape, .invalid_input, 'dot_i8_view requires rank-1 views')
+	}
+	n := a.numel()
+	if n != b.numel() {
+		return errors.new_literal(err_shape_mismatch, .invalid_input, 'length mismatch in dot_i8_view')
+	}
+	if n == 0 {
+		return QuantizedDotResult{
+			raw_accum:      0
+			value:          0.0
+			overflow_count: 0
+		}
+	}
+	if n <= u64(max_int) && a.is_c_contiguous() && b.is_c_contiguous() {
+		a_mv := a.as_memory_view() or { return translate_lower_error(err) }
+		b_mv := b.as_memory_view() or { return translate_lower_error(err) }
+		return dot_i8_ptrs_with_mask(unsafe { &i8(a_mv.raw_ptr()) }, unsafe { &i8(b_mv.raw_ptr()) },
+			n, accum, mask)
+	}
 	mut acc := i64(0)
 	mut ovf := u64(0)
-	for i in 0 .. a.len {
-		prod := i64(a[i]) * i64(b[i])
+	n_i64 := i64(n)
+	for i := i64(0); i < n_i64; i++ {
+		va := a.at_1d(i) or { return translate_lower_error(err) }
+		vb := b.at_1d(i) or { return translate_lower_error(err) }
+		prod := i64(va) * i64(vb)
 		next_acc, ovf_d := checked_add_i64_policy(acc, prod, accum)!
 		acc = next_acc
 		ovf += ovf_d
@@ -94,6 +324,10 @@ pub fn dot_i8_raw(a []i8, b []i8, accum AccumPolicy) !QuantizedDotResult {
 
 // dot_quantized computes the zero-point-adjusted dot product of two rank-1 per-tensor QuantizedTensors.
 pub fn dot_quantized(a &QuantizedTensor, b &QuantizedTensor, accum AccumPolicy) !QuantizedDotResult {
+	return dot_quantized_with_mask(a, b, accum, cpu.host_dispatch_mask())
+}
+
+fn dot_quantized_with_mask(a &QuantizedTensor, b &QuantizedTensor, accum AccumPolicy, mask u64) !QuantizedDotResult {
 	if accum == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset accum policy')
 	}
@@ -116,13 +350,23 @@ pub fn dot_quantized(a &QuantizedTensor, b &QuantizedTensor, accum AccumPolicy) 
 	mut acc := i64(0)
 	mut ovf := u64(0)
 	n := a.numel()
-	for i := u64(0); i < n; i++ {
-		qa := a.at_raw_i64(i)! - zpa
-		qb := b.at_raw_i64(i)! - zpb
-		prod := qa * qb
-		next_acc, ovf_d := checked_add_i64_policy(acc, prod, accum)!
-		acc = next_acc
-		ovf += ovf_d
+	if n > 0 && a.dtype() == .i8 && b.dtype() == .i8 && zpa == 0 && zpb == 0 && a.has_buf
+		&& b.has_buf {
+		a_mv := a.buf.as_view() or { return translate_lower_error(err) }
+		b_mv := b.buf.as_view() or { return translate_lower_error(err) }
+		raw_res := dot_i8_ptrs_with_mask(unsafe { &i8(a_mv.raw_ptr()) }, unsafe { &i8(b_mv.raw_ptr()) },
+			n, accum, mask)!
+		acc = raw_res.raw_accum
+		ovf = raw_res.overflow_count
+	} else {
+		for i := u64(0); i < n; i++ {
+			qa := a.at_raw_i64(i)! - zpa
+			qb := b.at_raw_i64(i)! - zpb
+			prod := qa * qb
+			next_acc, ovf_d := checked_add_i64_policy(acc, prod, accum)!
+			acc = next_acc
+			ovf += ovf_d
+		}
 	}
 	// Exact exponent-combined scaling (math.frexp/ldexp) avoids order-dependent intermediate overflow/underflow.
 	mut val := 0.0
@@ -183,6 +427,10 @@ pub fn dot_packed_f64(weights &PackedWeights, input tensor.TensorView[f64], nan_
 // dot_packed_quantized computes the blockwise integer-accumulated dot product of rank-1 PackedWeights
 // against a rank-1 per-tensor QuantizedTensor under explicit AccumPolicy (reset per block) and NanPolicy.
 pub fn dot_packed_quantized(weights &PackedWeights, act &QuantizedTensor, accum AccumPolicy, nan_policy kernels.NanPolicy) !PackedDotResult {
+	return dot_packed_quantized_with_mask(weights, act, accum, nan_policy, cpu.host_dispatch_mask())
+}
+
+fn dot_packed_quantized_with_mask(weights &PackedWeights, act &QuantizedTensor, accum AccumPolicy, nan_policy kernels.NanPolicy, mask u64) !PackedDotResult {
 	if !weights.is_valid() || !act.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized packed weights or activation')
 	}
@@ -204,6 +452,40 @@ pub fn dot_packed_quantized(weights &PackedWeights, act &QuantizedTensor, accum 
 	blk_bytes := pack_block_byte_size(weights.fmt, weights.blk_size)
 	mut total_ovf := u64(0)
 	mut acc := numeric.new_accumulator(nan_policy) or { return translate_lower_error(err) }
+	if weights.fmt == .q8_0_v1 && act.dtype() == .i8 && act_zp == 0 && weights.blk_count > 0
+		&& weights.has_buf && act.has_buf {
+		w_mv := weights.buf.as_view() or { return translate_lower_error(err) }
+		a_mv := act.buf.as_view() or { return translate_lower_error(err) }
+		w_ptr := unsafe { &u8(w_mv.raw_ptr()) }
+		a_ptr := unsafe { &i8(a_mv.raw_ptr()) }
+		use_avx2 := (mask & dot_i8_simd_mask_avx2) == dot_i8_simd_mask_avx2
+		for b := u64(0); b < weights.blk_count; b++ {
+			blk_scale := weights.block_scale(b)!
+			boff := b * blk_bytes
+			start := b * u64(weights.blk_size)
+			mut end := start + u64(weights.blk_size)
+			if end > n {
+				end = n
+			}
+			// blk_size <= 4096 => |blk_acc| <= 4096 * 16384 = 67,108,864 << max_i32 for all policies.
+			blk_len := end - start
+			blk_acc := dot_i8_block_dispatch(unsafe { &i8(w_ptr + boff + u64(4)) }, unsafe { a_ptr + start },
+				blk_len, use_avx2)
+			blk_val := f64(blk_acc) * blk_scale * act_scale.value()
+			if nan_policy == .reject && !math.is_finite(blk_val) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite block sum in dot_packed_quantized')
+			}
+			acc.add(blk_val) or { return translate_lower_error(err) }
+		}
+		val := acc.sum() or { return translate_lower_error(err) }
+		if nan_policy == .reject && !math.is_finite(val) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite result in dot_packed_quantized')
+		}
+		return PackedDotResult{
+			value:          val
+			overflow_count: total_ovf
+		}
+	}
 	for b := u64(0); b < weights.blk_count; b++ {
 		blk_scale := weights.block_scale(b)!
 		boff := int(b * blk_bytes)

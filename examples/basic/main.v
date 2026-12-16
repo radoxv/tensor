@@ -44,7 +44,7 @@ fn run_basic() ! {
 	total := tensor.sum_f64(copied.as_view()!, .strict, .reject)!
 	b00 := sum_out.at_2d(0, 0)!
 	unsafe {
-		C.printf(c'tensor 0.1.1 matmul_sum=%.1f bcast_00=%.1f\n', total, b00)
+		C.printf(c'tensor 0.2.0 matmul_sum=%.1f bcast_00=%.1f\n', total, b00)
 	}
 }
 

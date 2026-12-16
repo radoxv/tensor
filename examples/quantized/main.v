@@ -11,9 +11,11 @@ fn run_example() ! {
 	}
 	sch := quantized.symmetric_i8_scheme(.nearest_even, .reject)!
 	sc, rep := quantized.calibrate_f64(samples, quantized.CalibrationConfig{
-		method:    .absmax
-		scheme:    sch
-		min_scale: 0.001
+		method:     .histogram_mse
+		scheme:     sch
+		min_scale:  0.001
+		grid_steps: 16
+		num_bins:   32
 	})!
 	mut params := quantized.per_tensor_params(sc)!
 	defer {
@@ -28,6 +30,15 @@ fn run_example() ! {
 		qt.destroy()
 	}
 	dot_res := quantized.dot_quantized(&qt, &qt, .checked_i32)!
+	i8_raw := [i8(-128), 64, -32, 16]
+	defer {
+		unsafe { i8_raw.free() }
+	}
+	mut ti8 := tensor.from_slice[i8](i8_raw, tensor.shape_1d(4)!, .row_major)!
+	defer {
+		ti8.destroy()
+	}
+	i8_dot := quantized.dot_i8_view(ti8.as_view()!, ti8.as_view()!, .checked_i64)!
 
 	w_data := [1.0, -2.0, 0.5, 0.0, 4.0, -1.0]
 	x_data := [1.0, 0.5, -1.0]
@@ -75,9 +86,9 @@ fn run_example() ! {
 	w_len := wire.len()
 	q4_b := pw4.block_count()
 	unsafe {
-		C.printf(c'tensor 0.1.1 quantized pack v%u: rmse=%.6f dot=%.6f gemv0=%.6f wire=%d q4_blocks=%llu\n',
-			u32(quantized.pack_format_version), rep.rmse, dot_res.value, gemv0, w_len,
-			q4_b)
+		C.printf(c'tensor 0.2.0 quantized pack v%u: rmse=%.6f dot=%.6f i8_dot=%lld gemv0=%.6f wire=%d q4_blocks=%llu\n',
+			u32(quantized.pack_format_version), rep.rmse, dot_res.value, i8_dot.raw_accum,
+			gemv0, w_len, q4_b)
 	}
 }
 

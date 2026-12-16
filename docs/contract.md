@@ -5,7 +5,7 @@ contracts (pinned CLI version in `tools/drift/cli-version` and upstream
 revision in `tools/drift/revision`). `README.md` and `docs/modules/*.md`
 explain the API; they never override approved contracts.
 
-## Contract Plan (5 Contracts / 52 Cases)
+## Contract Plan (5 Contracts / 55 Cases)
 
 All 5 contracts use the typed `tensor-api@1` profile
 (`.drift/profiles/tensor-api@1.toml`), where:
@@ -23,8 +23,8 @@ All 5 contracts use the typed `tensor-api@1` profile
 | `.drift/contracts/tensor-core.toml` | `tensor.core` | `tensor.v`, `shape.v`, `layout.v`, `view.v`, `tensor_test.v`, `tensor_laws_test.v` | NumPy broadcasting, checked shape overflow, zero-value fail-closed, negative strides & flip bounds, transpose/axis validation, zero-copy `reshape_view` vs `reshape_copy`, mutable self-overlap rejection, scalar/zero-sized lifecycle, `base.resources.Budget` limits |
 | `.drift/contracts/tensor-ops.toml` | `tensor.ops` | `ops.v`, `ops_test.v` | Strided and contiguous `sum_f64`, `sum_compensated_f64`, `dot_f64`, broadcast `add_into_f64` with overlap atomicity, `scale_into_f64`, strict FMA `axpy_into_f64`, strided error-atomic `matmul_into_f64`, `sum_i64` overflow policies |
 | `.drift/contracts/tensor-dlpack.toml` | `tensor.dlpack` | `dlpack.v`, `dlpack_test.v` | C-ABI `DLTensor` layout & `DType`/`Device` mapping, borrowed export with non-zero offset & negative stride, O(1) owning move (`into_dlpack`) invalidating source, single-consumption enforcement, `consume_into_tensor` error atomicity, `strides == nil` compact C-order import, unaligned `byte_offset` rejection, non-CPU device rejection |
-| `.drift/contracts/tensor-quantized.toml` | `tensor.quantized` | `quantized/quantized.v`, `quantized/calibration.v`, `quantized/quantized_test.v` | Positive finite scale & reciprocal check, zero-point domain, `.unset` & zero-value fail-closed, symmetric `i8` & affine `u8` quantize/dequantize rounding modes, per-channel axis scaling, absmax/minmax/percentile/mse_grid calibration with measured error & explicit `min_scale` |
-| `.drift/contracts/tensor-quantized-packed.toml` | `tensor.quantized.packed` | `quantized/pack.v`, `quantized/dot.v`, `quantized/quantized_laws_test.v` | Versioned CRC32C-checked `q8_0_v1` & `q4_0_v1` packing/wire round-trip & corruption rejection, `checked_i32`/`checked_i64`/`saturating_i32` dot overflow control, affine zero-point dot & error-atomic packed GEMV |
+| `.drift/contracts/tensor-quantized.toml` | `tensor.quantized` | `quantized/quantized.v`, `quantized/calibration.v`, `quantized/quantized_test.v` | Positive finite scale & reciprocal check, zero-point domain, `.unset` & zero-value fail-closed, symmetric `i8` & affine `u8` quantize/dequantize rounding modes, per-channel axis scaling, absmax/minmax/percentile/mse_grid/histogram_mse/histogram_kl calibration with measured error & explicit `min_scale` |
+| `.drift/contracts/tensor-quantized-packed.toml` | `tensor.quantized.packed` | `quantized/pack.v`, `quantized/dot.v`, `quantized/dot_i8_simd.h`, `quantized/quantized_laws_test.v` | Versioned CRC32C-checked `q8_0_v1` & `q4_0_v1` packing/wire round-trip & corruption rejection, widening `checked_i32`/`checked_i64`/`saturating_i32` dot overflow & prefix-overflow control, contiguous/strided `dot_i8_view`, affine zero-point dot & error-atomic packed GEMV |
 
 ## Governance Rules
 

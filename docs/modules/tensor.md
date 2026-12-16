@@ -38,7 +38,7 @@ the intercepted lower-layer error is released via `errors.destroy_error(err)`:
 
 ## Core Types and Policies
 
-- `pub const version = '0.1.1'`
+- `pub const version = '0.2.0'`
 - `pub const max_rank = 16`
 - `pub enum DType { unset, f64, f32, i64, i32, i16, i8, u64, u32, u16, u8, boolean }`
   - `dtype_of[T]() !DType`, `(d DType) byte_size() !u64`, `is_valid()`, `is_float()`, `is_signed_int()`, `is_unsigned_int()`, `is_integer()`
@@ -99,7 +99,7 @@ the intercepted lower-layer error is released via `errors.destroy_error(err)`:
 
 ## DLPack v1.0 C-ABI Interoperability (`dlpack.v`)
 
-Verified on 64-bit little-endian targets (Linux x86-64 / Windows x64; 32-bit C-ABI unsupported in `v0.1.1`):
+Verified on 64-bit little-endian targets (Linux x86-64 / Windows x64; 32-bit C-ABI unsupported in `v0.2.0`):
 - C-ABI structs using fixed-width integer types only (`i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `voidptr`):
   `DLPackVersion` (8 B), `DLDevice` (8 B), `DLDataType` (4 B), `DLTensor` (48 B),
   `DLPackVersionedDeleter = fn (&DLManagedTensorVersioned)`, and

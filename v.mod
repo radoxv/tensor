@@ -1,7 +1,7 @@
 Module {
 	name: 'tensor'
 	description: 'Explicit-policy typed tensors, strided views, DLPack interop, and quantization for V'
-	version: '0.1.1'
+	version: '0.2.0'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/tensor'

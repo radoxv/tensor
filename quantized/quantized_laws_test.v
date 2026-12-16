@@ -3,6 +3,7 @@ module quantized
 import base.errors
 import kernels
 import kernels.bits
+import kernels.cpu
 import kernels.numeric
 import kernels.random
 import math
@@ -62,7 +63,8 @@ fn test_law_calibration_report_matches_oracle() {
 		samples[i] = rng.uniform_f64(-12.0, 25.0)!
 	}
 	sch := affine_u8_scheme(.nearest_even, .reject)!
-	methods := [CalibrationMethod.absmax, .minmax, .percentile, .mse_grid]
+	methods := [CalibrationMethod.absmax, .minmax, .percentile, .mse_grid, .histogram_mse,
+		.histogram_kl]
 	defer {
 		unsafe { methods.free() }
 	}
@@ -74,6 +76,7 @@ fn test_law_calibration_report_matches_oracle() {
 			percentile_lo: 2.0
 			percentile_hi: 98.0
 			grid_steps:    17
+			num_bins:      256
 		})!
 		assert rep.sample_count == u64(n)
 		// Independent oracle verification
@@ -596,6 +599,542 @@ fn test_law_gemv_packed_empty_nibble_neg8_compensation_and_propagate() {
 		assert math.f64_bits(to_p8.at_1d(r)!) == math.f64_bits(op8_n0[int(r)])
 		assert math.f64_bits(to_p4.at_1d(r)!) == math.f64_bits(op4_n0[int(r)])
 	}
+}
+
+// Independent naive scalar i64 reference oracle for dot_i8_raw / dot_i8_view.
+fn oracle_dot_i8_scalar(a []i8, b []i8, accum AccumPolicy) !QuantizedDotResult {
+	mut acc := i64(0)
+	mut ovf := u64(0)
+	for i in 0 .. a.len {
+		prod := i64(a[i]) * i64(b[i])
+		match accum {
+			.checked_i32 {
+				sum := acc + prod
+				if sum > i64(max_i32) || sum < i64(min_i32) {
+					return errors.new_literal(err_overflow, .invalid_input, 'oracle i32 overflow')
+				}
+				acc = sum
+			}
+			.checked_i64 {
+				acc += prod
+			}
+			.saturating_i32 {
+				sum := acc + prod
+				if sum > i64(max_i32) {
+					acc = i64(max_i32)
+					ovf++
+				} else if sum < i64(min_i32) {
+					acc = i64(min_i32)
+					ovf++
+				} else {
+					acc = sum
+				}
+			}
+			.unset {
+				return errors.new_literal(err_invalid_policy, .invalid_input, 'unset')
+			}
+		}
+	}
+	return QuantizedDotResult{
+		raw_accum:      acc
+		value:          f64(acc)
+		overflow_count: ovf
+	}
+}
+
+fn verify_dot_i8_tiers(a []i8, b []i8, accum AccumPolicy) ! {
+	host_mask := cpu.host_dispatch_mask()
+	r_oracle := oracle_dot_i8_scalar(a, b, accum) or {
+		oracle_code := errors.code_of(err)
+		errors.destroy_error(err)
+		if _ := dot_i8_raw_with_mask(a, b, accum, 0) {
+			assert false
+		} else {
+			assert errors.code_of(err) == oracle_code
+			errors.destroy_error(err)
+		}
+		if _ := dot_i8_raw_with_mask(a, b, accum, host_mask) {
+			assert false
+		} else {
+			assert errors.code_of(err) == oracle_code
+			errors.destroy_error(err)
+		}
+		return
+	}
+	r_port := dot_i8_raw_with_mask(a, b, accum, 0)!
+	r_host := dot_i8_raw_with_mask(a, b, accum, host_mask)!
+	assert r_port.raw_accum == r_oracle.raw_accum
+	assert r_port.overflow_count == r_oracle.overflow_count
+	assert math.f64_bits(r_port.value) == math.f64_bits(r_oracle.value)
+	assert r_host.raw_accum == r_oracle.raw_accum
+	assert r_host.overflow_count == r_oracle.overflow_count
+	assert math.f64_bits(r_host.value) == math.f64_bits(r_oracle.value)
+}
+
+fn next_rand_i8_val(mut rng random.Rng, modulus u32, bias int) !i64 {
+	r := rng.next_u32()!
+	return i64(int(r % modulus) - bias)
+}
+
+fn oracle_dot_packed_q8_scalar(weights &PackedWeights, act &QuantizedTensor, accum AccumPolicy, nan_policy kernels.NanPolicy) !PackedDotResult {
+	n := weights.numel()
+	act_scale := act.scale_at(0)!
+	act_zp := i64(act_scale.zero_point())
+	blk_bytes := pack_block_byte_size(weights.fmt, weights.blk_size)
+	mut total_ovf := u64(0)
+	mut acc := numeric.new_accumulator(nan_policy)!
+	for b := u64(0); b < weights.blk_count; b++ {
+		blk_scale := weights.block_scale(b)!
+		boff := int(b * blk_bytes)
+		start := b * u64(weights.blk_size)
+		mut end := start + u64(weights.blk_size)
+		if end > n {
+			end = n
+		}
+		mut blk_acc := i64(0)
+		for idx := start; idx < end; idx++ {
+			lane := int(idx - start)
+			bv := weights.buf.at(boff + 4 + lane)!
+			wq := i64(i8(bv))
+			aq := act.at_raw_i64(idx)! - act_zp
+			next_acc, ovf_d := checked_add_i64_policy(blk_acc, wq * aq, accum)!
+			blk_acc = next_acc
+			total_ovf += ovf_d
+		}
+		acc.add(f64(blk_acc) * blk_scale * act_scale.value())!
+	}
+	return PackedDotResult{
+		value:          acc.sum()!
+		overflow_count: total_ovf
+	}
+}
+
+fn verify_dot_quantized_and_packed_parity(mut rng random.Rng) ! {
+	host_mask := cpu.host_dispatch_mask()
+	policies := [AccumPolicy.checked_i32, .checked_i64, .saturating_i32]
+	defer {
+		unsafe { policies.free() }
+	}
+	n_q := 131
+	mut qa_raw := []i8{len: n_q}
+	mut qb_raw := []i8{len: n_q}
+	defer {
+		unsafe {
+			qa_raw.free()
+			qb_raw.free()
+		}
+	}
+	for i in 0 .. n_q {
+		qa_raw[i] = i8(next_rand_i8_val(mut rng, 255, 127)!)
+		qb_raw[i] = i8(next_rand_i8_val(mut rng, 255, 127)!)
+	}
+	sc_a := new_scale(0.125, 0, .i8, .symmetric)!
+	sc_b := new_scale(0.25, 0, .i8, .symmetric)!
+	mut pa := per_tensor_params(sc_a)!
+	mut pb := per_tensor_params(sc_b)!
+	defer {
+		pa.destroy()
+		pb.destroy()
+	}
+	sch_q := symmetric_i8_scheme(.nearest_even, .reject)!
+	mut qt_a := from_raw_i8(qa_raw, tensor.shape_1d(n_q)!, &pa, sch_q)!
+	mut qt_b := from_raw_i8(qb_raw, tensor.shape_1d(n_q)!, &pb, sch_q)!
+	defer {
+		qt_a.destroy()
+		qt_b.destroy()
+	}
+	for p in policies {
+		dq_port := dot_quantized_with_mask(&qt_a, &qt_b, p, 0)!
+		dq_host := dot_quantized_with_mask(&qt_a, &qt_b, p, host_mask)!
+		dq_oracle := oracle_dot_i8_scalar(qa_raw, qb_raw, p)!
+		assert dq_port.raw_accum == dq_oracle.raw_accum
+		assert dq_host.raw_accum == dq_oracle.raw_accum
+		assert dq_port.overflow_count == dq_oracle.overflow_count
+		assert dq_host.overflow_count == dq_oracle.overflow_count
+		assert math.f64_bits(dq_port.value) == math.f64_bits(dq_host.value)
+		assert math.abs(dq_host.value - f64(dq_oracle.raw_accum) * 0.125 * 0.25) < 1e-12
+	}
+
+	mut f_w := []f64{len: n_q}
+	defer {
+		unsafe { f_w.free() }
+	}
+	for i in 0 .. n_q {
+		f_w[i] = f64(qa_raw[i]) * 0.125
+	}
+	mut tw := tensor.from_slice[f64](f_w, tensor.shape_1d(n_q)!, .row_major)!
+	defer {
+		tw.destroy()
+	}
+	mut pw := pack_f64(tw.as_view()!, PackConfig{
+		format:     .q8_0_v1
+		block_size: 32
+		rounding:   .nearest_even
+		nan_policy: .reject
+		min_scale:  0.001
+	})!
+	defer {
+		pw.destroy()
+	}
+	for p in policies {
+		dpq_port := dot_packed_quantized_with_mask(&pw, &qt_b, p, .reject, 0)!
+		dpq_host := dot_packed_quantized_with_mask(&pw, &qt_b, p, .reject, host_mask)!
+		dpq_oracle := oracle_dot_packed_q8_scalar(&pw, &qt_b, p, .reject)!
+		assert math.f64_bits(dpq_port.value) == math.f64_bits(dpq_oracle.value)
+		assert math.f64_bits(dpq_host.value) == math.f64_bits(dpq_oracle.value)
+		assert dpq_port.overflow_count == dpq_oracle.overflow_count
+		assert dpq_host.overflow_count == dpq_oracle.overflow_count
+	}
+
+	// Worst-case block_size = 4096 all-extreme q8_0_v1 (4096 * 127 * 127 = 66,064,384 << max_i32)
+	n_max_blk := 4097
+	mut max_w := []f64{len: n_max_blk, init: -127.0}
+	mut max_a := []i8{len: n_max_blk, init: i8(-127)}
+	defer {
+		unsafe {
+			max_w.free()
+			max_a.free()
+		}
+	}
+	mut tw_max := tensor.from_slice[f64](max_w, tensor.shape_1d(n_max_blk)!, .row_major)!
+	defer {
+		tw_max.destroy()
+	}
+	mut pw_max := pack_f64(tw_max.as_view()!, PackConfig{
+		format:     .q8_0_v1
+		block_size: 4096
+		rounding:   .nearest_even
+		nan_policy: .reject
+		min_scale:  0.001
+	})!
+	defer {
+		pw_max.destroy()
+	}
+	mut qt_max := from_raw_i8(max_a, tensor.shape_1d(n_max_blk)!, &pb, sch_q)!
+	defer {
+		qt_max.destroy()
+	}
+	for p in policies {
+		rm_port := dot_packed_quantized_with_mask(&pw_max, &qt_max, p, .reject, 0)!
+		rm_host := dot_packed_quantized_with_mask(&pw_max, &qt_max, p, .reject, host_mask)!
+		rm_oracle := oracle_dot_packed_q8_scalar(&pw_max, &qt_max, p, .reject)!
+		assert math.f64_bits(rm_port.value) == math.f64_bits(rm_oracle.value)
+		assert math.f64_bits(rm_host.value) == math.f64_bits(rm_oracle.value)
+		assert rm_port.overflow_count == 0 && rm_host.overflow_count == 0
+	}
+}
+
+fn test_law_dot_i8_differential_oracle_and_tier_equivalence() {
+	$if gcc || clang {
+		$if amd64 {
+			assert cpu.simd_compiled()
+		}
+	}
+	mut rng := random.seeded(random.seed_from_u64(0x17d07001), .pcg32_v1)!
+	policies := [AccumPolicy.checked_i32, .checked_i64, .saturating_i32]
+	defer {
+		unsafe { policies.free() }
+	}
+	// Exhaustive tail lengths 0..131 (every non-multiple of 32/16/8) on random + alternating extremes
+	for n in 0 .. 132 {
+		mut a := []i8{len: n}
+		mut b := []i8{len: n}
+		mut ea := []i8{len: n}
+		mut eb := []i8{len: n}
+		for i in 0 .. n {
+			a[i] = i8(next_rand_i8_val(mut rng, 256, 128)!)
+			b[i] = i8(next_rand_i8_val(mut rng, 256, 128)!)
+			ea[i] = if (i & 1) == 0 { i8(-128) } else { i8(127) }
+			eb[i] = if ((i >> 1) & 1) == 0 { i8(-128) } else { i8(127) }
+		}
+		for p in policies {
+			verify_dot_i8_tiers(a, b, p)!
+			verify_dot_i8_tiers(ea, eb, p)!
+		}
+		unsafe {
+			a.free()
+			b.free()
+			ea.free()
+			eb.free()
+		}
+	}
+
+	// Block-flush boundaries (65535, 65536, 65537)
+	block_lens := [512, 4096, 65535, 65536, 65537]
+	defer {
+		unsafe { block_lens.free() }
+	}
+	for n in block_lens {
+		mut a := []i8{len: n}
+		mut b := []i8{len: n}
+		for i in 0 .. n {
+			a[i] = i8(next_rand_i8_val(mut rng, 256, 128)!)
+			b[i] = i8(next_rand_i8_val(mut rng, 256, 128)!)
+		}
+		for p in policies {
+			verify_dot_i8_tiers(a, b, p)!
+		}
+		unsafe {
+			a.free()
+			b.free()
+		}
+	}
+
+	// Multi-phase oscillating saturation stress test (independently pre-calculated: 14 clamps total,
+	// final raw_accum == min_i32):
+	//   Phase 1 [0..131075): 131,075 x (-128,-128) -> 4 positive clamps (acc = max_i32)
+	//   Phase 2 [131075..131125): 50 x (-128,127) = -812,800 -> retreats > 524,288 margin (re-enters certified SIMD!)
+	//   Phase 3 [131125..131180): 55 x (-128,-128) -> 6 more positive clamps (total 10, acc = max_i32)
+	//   Phase 4 [131180..131184): (-1,1), (2,1), (-1,1), (1,1) -> 1 clamp + exact endpoint hit (total 11, acc = max_i32)
+	//   Phase 5 [131184..395395): 264,211 x (-128,127) -> crosses 0 via certified SIMD into 3 negative clamps (total 14, acc = min_i32)
+	n_osc := 395395
+	mut oa := []i8{len: n_osc, init: i8(-128)}
+	mut ob := []i8{len: n_osc, init: i8(-128)}
+	defer {
+		unsafe {
+			oa.free()
+			ob.free()
+		}
+	}
+	for k in 131075 .. 131125 {
+		ob[k] = i8(127)
+	}
+	oa[131180] = i8(-1)
+	ob[131180] = i8(1)
+	oa[131181] = i8(2)
+	ob[131181] = i8(1)
+	oa[131182] = i8(-1)
+	ob[131182] = i8(1)
+	oa[131183] = i8(1)
+	ob[131183] = i8(1)
+	for k in 131184 .. n_osc {
+		ob[k] = i8(127)
+	}
+	osc_sat_oracle := oracle_dot_i8_scalar(oa, ob, .saturating_i32)!
+	assert osc_sat_oracle.raw_accum == i64(min_i32)
+	assert osc_sat_oracle.overflow_count == u64(14)
+	for p in policies {
+		verify_dot_i8_tiers(oa, ob, p)!
+	}
+
+	verify_dot_quantized_and_packed_parity(mut rng)!
+}
+
+fn law_eval_holdout_sqnr(holdout []f64, sc Scale, rounding QuantRounding) !f64 {
+	mut mse := 0.0
+	mut sig := 0.0
+	for x in holdout {
+		q := sc.quantize_scalar(x, rounding, .reject)!
+		dq := sc.dequantize_scalar(q)!
+		d := dq - x
+		mse += d * d
+		sig += x * x
+	}
+	if mse == 0.0 {
+		return if sig > 0.0 { math.inf(1) } else { 0.0 }
+	}
+	return 10.0 * math.log10(sig / mse)
+}
+
+fn law_gen_gaussian(mut rng random.Rng, n int, n_outliers int, outlier_mag f64) ![]f64 {
+	mut out := []f64{len: n}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { out.free() }
+		}
+	}
+	mut i := 0
+	for i < n {
+		u1 := rng.uniform_f64(1e-12, 1.0)!
+		u2 := rng.uniform_f64(0.0, 1.0)!
+		r := math.sqrt(-2.0 * math.log(u1))
+		theta := 2.0 * math.pi * u2
+		out[i] = r * math.cos(theta)
+		if i + 1 < n {
+			out[i + 1] = r * math.sin(theta)
+		}
+		i += 2
+	}
+	if n_outliers > 0 {
+		step := n / n_outliers
+		if step > 0 {
+			for k in 0 .. n_outliers {
+				idx := k * step
+				if idx < n {
+					sign := if (k & 1) == 0 { 1.0 } else { -1.0 }
+					out[idx] = sign * outlier_mag
+				}
+			}
+		}
+	}
+	ok = true
+	return out
+}
+
+fn test_law_histogram_calibration_holdout_sqnr_oracle() {
+	mut rng := random.seeded(random.seed_from_u64(0x19ca1001), .pcg32_v1)!
+	sch_sym := symmetric_i8_scheme(.nearest_even, .reject)!
+	sch_u8 := affine_u8_scheme(.nearest_even, .reject)!
+
+	// 1. Gaussian N(0, 1) with separate holdout: histogram_mse matches exact mse_grid within 0.5 dB
+	g_tr := law_gen_gaussian(mut rng, 4096, 0, 0.0)!
+	g_ho := law_gen_gaussian(mut rng, 2048, 0, 0.0)!
+	defer {
+		unsafe {
+			g_tr.free()
+			g_ho.free()
+		}
+	}
+	sc_g_mse, _ := calibrate_f64(g_tr, CalibrationConfig{
+		method:     .mse_grid
+		scheme:     sch_sym
+		min_scale:  1e-5
+		grid_steps: 32
+	})!
+	sc_g_hm, _ := calibrate_f64(g_tr, CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     sch_sym
+		min_scale:  1e-5
+		grid_steps: 64
+		num_bins:   512
+	})!
+	sc_g_kl, _ := calibrate_f64(g_tr, CalibrationConfig{
+		method:     .histogram_kl
+		scheme:     sch_sym
+		min_scale:  1e-5
+		grid_steps: 64
+		num_bins:   512
+	})!
+	sq_g_mse := law_eval_holdout_sqnr(g_ho, sc_g_mse, .nearest_even)!
+	sq_g_hm := law_eval_holdout_sqnr(g_ho, sc_g_hm, .nearest_even)!
+	sq_g_kl := law_eval_holdout_sqnr(g_ho, sc_g_kl, .nearest_even)!
+	assert sq_g_hm >= sq_g_mse - 0.5
+	assert sq_g_kl >= sq_g_mse - 3.0
+
+	// 2. Laplace(0, 1) with separate holdout
+	mut l_tr := []f64{len: 4096}
+	mut l_ho := []f64{len: 2048}
+	defer {
+		unsafe {
+			l_tr.free()
+			l_ho.free()
+		}
+	}
+	for i in 0 .. l_tr.len {
+		u := rng.uniform_f64(-0.4999999, 0.4999999)!
+		l_tr[i] = if u < 0.0 { math.log(1.0 + 2.0 * u) } else { -math.log(1.0 - 2.0 * u) }
+	}
+	for i in 0 .. l_ho.len {
+		u := rng.uniform_f64(-0.4999999, 0.4999999)!
+		l_ho[i] = if u < 0.0 { math.log(1.0 + 2.0 * u) } else { -math.log(1.0 - 2.0 * u) }
+	}
+	sc_l_mse, _ := calibrate_f64(l_tr, CalibrationConfig{
+		method:     .mse_grid
+		scheme:     sch_sym
+		min_scale:  1e-5
+		grid_steps: 32
+	})!
+	sc_l_hm, _ := calibrate_f64(l_tr, CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     sch_sym
+		min_scale:  1e-5
+		grid_steps: 64
+		num_bins:   512
+	})!
+	sq_l_mse := law_eval_holdout_sqnr(l_ho, sc_l_mse, .nearest_even)!
+	sq_l_hm := law_eval_holdout_sqnr(l_ho, sc_l_hm, .nearest_even)!
+	assert sq_l_hm >= sq_l_mse - 0.75
+
+	// 3. Rare extreme outliers (+-50 in N(0,1)) with clean holdout: histogram_kl clips outliers strongly
+	o_tr := law_gen_gaussian(mut rng, 8192, 2, 50.0)!
+	defer {
+		unsafe { o_tr.free() }
+	}
+	sc_o_abs, _ := calibrate_f64(o_tr, CalibrationConfig{
+		method:    .absmax
+		scheme:    sch_sym
+		min_scale: 1e-5
+	})!
+	sc_o_kl, _ := calibrate_f64(o_tr, CalibrationConfig{
+		method:     .histogram_kl
+		scheme:     sch_sym
+		min_scale:  1e-5
+		grid_steps: 128
+		num_bins:   2048
+	})!
+	sq_o_abs := law_eval_holdout_sqnr(g_ho, sc_o_abs, .nearest_even)!
+	sq_o_kl := law_eval_holdout_sqnr(g_ho, sc_o_kl, .nearest_even)!
+	assert sq_o_kl > sq_o_abs + 10.0
+
+	// 4. ReLU-like spiky affine u8 (50% exact zeros): histogram_mse stays within budget of exact mse_grid
+	mut r_tr := law_gen_gaussian(mut rng, 4096, 0, 0.0)!
+	mut r_ho := law_gen_gaussian(mut rng, 2048, 0, 0.0)!
+	defer {
+		unsafe {
+			r_tr.free()
+			r_ho.free()
+		}
+	}
+	for i in 0 .. r_tr.len {
+		if r_tr[i] < 0.0 {
+			r_tr[i] = 0.0
+		}
+	}
+	for i in 0 .. r_ho.len {
+		if r_ho[i] < 0.0 {
+			r_ho[i] = 0.0
+		}
+	}
+	r_tr[0] = 25.0
+	sc_r_mse, _ := calibrate_f64(r_tr, CalibrationConfig{
+		method:     .mse_grid
+		scheme:     sch_u8
+		min_scale:  1e-5
+		grid_steps: 32
+	})!
+	sc_r_hm, _ := calibrate_f64(r_tr, CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     sch_u8
+		min_scale:  1e-5
+		grid_steps: 64
+		num_bins:   512
+	})!
+	sq_r_mse := law_eval_holdout_sqnr(r_ho, sc_r_mse, .nearest_even)!
+	sq_r_hm := law_eval_holdout_sqnr(r_ho, sc_r_hm, .nearest_even)!
+	assert sq_r_hm >= sq_r_mse - 0.75
+
+	// 5. Smooth non-negative affine u8 (half-normal |N(0,1)| + outlier @ 25): histogram_kl clips outlier strongly
+	mut h_tr := law_gen_gaussian(mut rng, 8192, 0, 0.0)!
+	mut h_ho := law_gen_gaussian(mut rng, 2048, 0, 0.0)!
+	defer {
+		unsafe {
+			h_tr.free()
+			h_ho.free()
+		}
+	}
+	for i in 0 .. h_tr.len {
+		h_tr[i] = math.abs(h_tr[i])
+	}
+	for i in 0 .. h_ho.len {
+		h_ho[i] = math.abs(h_ho[i])
+	}
+	h_tr[0] = 25.0
+	sc_h_mm, _ := calibrate_f64(h_tr, CalibrationConfig{
+		method:    .minmax
+		scheme:    sch_u8
+		min_scale: 1e-5
+	})!
+	sc_h_kl, _ := calibrate_f64(h_tr, CalibrationConfig{
+		method:     .histogram_kl
+		scheme:     sch_u8
+		min_scale:  1e-5
+		grid_steps: 256
+		num_bins:   4096
+	})!
+	sq_h_mm := law_eval_holdout_sqnr(h_ho, sc_h_mm, .nearest_even)!
+	sq_h_kl := law_eval_holdout_sqnr(h_ho, sc_h_kl, .nearest_even)!
+	assert sq_h_kl > sq_h_mm + 10.0
 }
 
 fn test_law_gemv_packed_mul_order_fallback_wide_and_overflow_atomic() {

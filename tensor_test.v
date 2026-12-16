@@ -5,7 +5,7 @@ import base.resources
 import memory
 
 fn test_tensor_version_and_dtype_device() {
-	assert version == '0.1.1'
+	assert version == '0.2.0'
 	assert dtype_of[f64]()! == .f64
 	assert dtype_of[f32]()! == .f32
 	assert dtype_of[i64]()! == .i64

@@ -9,7 +9,7 @@ import base.resources
 import memory
 
 // version is the current library release version matching v.mod.
-pub const version = '0.1.1'
+pub const version = '0.2.0'
 
 // max_rank is the maximum tensor rank stored inline in Shape and TensorLayout.
 pub const max_rank = 16
@@ -51,7 +51,7 @@ pub enum DType {
 }
 
 // DeviceType identifies the execution/memory device class (DLPack v1.0 aligned).
-// Zero value .unset fails closed. Non-CPU kinds are metadata descriptors only in v0.1.1.
+// Zero value .unset fails closed. Non-CPU kinds are metadata descriptors only in v0.2.0.
 pub enum DeviceType {
 	unset
 	cpu

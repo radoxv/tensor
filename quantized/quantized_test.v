@@ -790,3 +790,567 @@ fn test_pack_decode_subnormal_f32_scale_and_q8_min_i8_rejected() {
 		assert_err_code(err, err_corrupt_format)
 	}
 }
+
+fn test_dot_i8_widening_large_negative_prefix_and_views() {
+	// N = 200,000 all -128 -> exact i64 sum = 200,000 * 16,384 = 3,276,800,000 (> max_i32, 0 i32 wrap)
+	n_big := 200000
+	mut a_big := []i8{len: n_big, init: i8(-128)}
+	mut b_big := []i8{len: n_big, init: i8(-128)}
+	defer {
+		unsafe {
+			a_big.free()
+			b_big.free()
+		}
+	}
+	r_big64 := dot_i8_raw(a_big, b_big, .checked_i64)!
+	assert r_big64.raw_accum == i64(3276800000)
+	assert r_big64.overflow_count == 0
+	if _ := dot_i8_raw(a_big, b_big, .checked_i32) {
+		assert false
+	} else {
+		assert_err_code(err, err_overflow)
+	}
+	r_big_sat := dot_i8_raw(a_big, b_big, .saturating_i32)!
+	assert r_big_sat.raw_accum == i64(max_i32)
+	assert r_big_sat.overflow_count == u64(n_big - 131071)
+
+	// Negative prefix overflow at 132,105 products of (-128)*(127) = -16,256,
+	// followed by +10 * 16,384 cancellation bringing final sum back inside [min_i32, max_i32].
+	// checked_i32 MUST still reject with err_overflow (66107)!
+	n_neg := 132115
+	mut a_neg := []i8{len: n_neg, init: i8(-128)}
+	mut b_neg := []i8{len: n_neg, init: i8(127)}
+	defer {
+		unsafe {
+			a_neg.free()
+			b_neg.free()
+		}
+	}
+	for k in 132105 .. n_neg {
+		b_neg[k] = i8(-128)
+	}
+	if _ := dot_i8_raw(a_neg, b_neg, .checked_i32) {
+		assert false
+	} else {
+		assert_err_code(err, err_overflow)
+	}
+	r_neg64 := dot_i8_raw(a_neg, b_neg, .checked_i64)!
+	assert r_neg64.raw_accum == i64(132105) * i64(-16256) + i64(10) * i64(16384)
+	r_neg_sat := dot_i8_raw(a_neg, b_neg, .saturating_i32)!
+	assert r_neg_sat.overflow_count == 1
+	assert r_neg_sat.raw_accum == i64(min_i32) + i64(10) * i64(16384)
+
+	// dot_i8_view: contiguous, non-zero offset slice, strided, flipped, broadcast, empty, errors
+	mut va_data := []i8{len: 100}
+	mut vb_data := []i8{len: 100}
+	defer {
+		unsafe {
+			va_data.free()
+			vb_data.free()
+		}
+	}
+	for i in 0 .. 100 {
+		va_data[i] = i8(((i * 37) % 256) - 128)
+		vb_data[i] = i8(((i * 73 + 11) % 256) - 128)
+	}
+	mut ta := tensor.from_slice[i8](va_data, tensor.shape_1d(100)!, .row_major)!
+	mut tb := tensor.from_slice[i8](vb_data, tensor.shape_1d(100)!, .row_major)!
+	defer {
+		ta.destroy()
+		tb.destroy()
+	}
+	// Contiguous full
+	r_v_full := dot_i8_view(ta.as_view()!, tb.as_view()!, .checked_i32)!
+	r_s_full := dot_i8_raw(va_data, vb_data, .checked_i32)!
+	assert r_v_full.raw_accum == r_s_full.raw_accum
+
+	// Contiguous non-zero offset slice (length 45, non-multiple of 32)
+	sa_off := ta.as_view()!.slice_axis(0, 7, 52, 1)!
+	sb_off := tb.as_view()!.slice_axis(0, 13, 58, 1)!
+	r_v_off := dot_i8_view(sa_off, sb_off, .checked_i64)!
+	mut ref_off := i64(0)
+	for i in 0 .. 45 {
+		ref_off += i64(va_data[7 + i]) * i64(vb_data[13 + i])
+	}
+	assert r_v_off.raw_accum == ref_off
+
+	// Strided (step 2 vs step 3) + flipped (negative stride)
+	sa_str := ta.as_view()!.slice_axis(0, 2, 62, 2)!
+	sb_str := tb.as_view()!.slice_axis(0, 1, 91, 3)!.flip_axis(0)!
+	r_v_str := dot_i8_view(sa_str, sb_str, .checked_i32)!
+	mut ref_str := i64(0)
+	for i in 0 .. 30 {
+		ref_str += i64(va_data[2 + i * 2]) * i64(vb_data[1 + (29 - i) * 3])
+	}
+	assert r_v_str.raw_accum == ref_str
+
+	// Zero-stride broadcast
+	mut t1 := tensor.full[i8](tensor.shape_1d(1)!, i8(-128), .row_major)!
+	defer {
+		t1.destroy()
+	}
+	bc_a := t1.as_view()!.broadcast_to(tensor.shape_1d(37)!)!
+	bc_b := tb.as_view()!.slice_axis(0, 0, 37, 1)!
+	r_v_bc := dot_i8_view(bc_a, bc_b, .checked_i64)!
+	mut ref_bc := i64(0)
+	for i in 0 .. 37 {
+		ref_bc += i64(-128) * i64(vb_data[i])
+	}
+	assert r_v_bc.raw_accum == ref_bc
+
+	// Empty view
+	mut te := tensor.zeros[i8](tensor.shape_1d(0)!, .row_major)!
+	defer {
+		te.destroy()
+	}
+	r_empty := dot_i8_view(te.as_view()!, te.as_view()!, .checked_i32)!
+	assert r_empty.raw_accum == 0 && r_empty.value == 0.0 && r_empty.overflow_count == 0
+
+	// Fail-closed errors on dot_i8_view
+	if _ := dot_i8_view(ta.as_view()!, tb.as_view()!, .unset) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_policy)
+	}
+	if _ := dot_i8_view(tensor.TensorView[i8]{}, tb.as_view()!, .checked_i32) {
+		assert false
+	} else {
+		assert_err_code(err, err_uninitialized)
+	}
+	if _ := dot_i8_view(sa_off, tb.as_view()!, .checked_i32) {
+		assert false
+	} else {
+		assert_err_code(err, err_shape_mismatch)
+	}
+	mut t2d := tensor.zeros[i8](tensor.shape_2d(2, 2)!, .row_major)!
+	defer {
+		t2d.destroy()
+	}
+	if _ := dot_i8_view(t2d.as_view()!, t2d.as_view()!, .checked_i32) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_shape)
+	}
+}
+
+fn test_histogram_calibration_validation_tiebreak_and_edge_cases() {
+	sch_sym := symmetric_i8_scheme(.nearest_even, .reject)!
+	sch_u8 := affine_u8_scheme(.nearest_even, .reject)!
+	sch_i8_aff := affine_i8_scheme(.nearest_even, .reject)!
+
+	base_s := [-2.0, -0.5, 0.0, 0.5, 1.5, 4.0]
+	defer {
+		unsafe { base_s.free() }
+	}
+	// Invalid num_bins and grid_steps for histogram_mse and histogram_kl
+	bad_mse_bins := [0, 15, 4097]
+	defer {
+		unsafe { bad_mse_bins.free() }
+	}
+	for b in bad_mse_bins {
+		if _, _ := calibrate_f64(base_s, CalibrationConfig{
+			method:     .histogram_mse
+			scheme:     sch_sym
+			min_scale:  0.001
+			grid_steps: 16
+			num_bins:   b
+		})
+		{
+			assert false
+		} else {
+			assert_err_code(err, err_invalid_calibration)
+		}
+	}
+	bad_kl_bins := [0, 128, 255, 4097]
+	defer {
+		unsafe { bad_kl_bins.free() }
+	}
+	for b in bad_kl_bins {
+		if _, _ := calibrate_f64(base_s, CalibrationConfig{
+			method:     .histogram_kl
+			scheme:     sch_sym
+			min_scale:  0.001
+			grid_steps: 16
+			num_bins:   b
+		})
+		{
+			assert false
+		} else {
+			assert_err_code(err, err_invalid_calibration)
+		}
+	}
+	hist_methods := [CalibrationMethod.histogram_mse, .histogram_kl]
+	defer {
+		unsafe { hist_methods.free() }
+	}
+	for m in hist_methods {
+		if _, _ := calibrate_f64(base_s, CalibrationConfig{
+			method:     m
+			scheme:     sch_sym
+			min_scale:  0.001
+			grid_steps: 1
+			num_bins:   256
+		})
+		{
+			assert false
+		} else {
+			assert_err_code(err, err_invalid_calibration)
+		}
+		if _, _ := calibrate_f64(base_s, CalibrationConfig{
+			method:     m
+			scheme:     sch_sym
+			min_scale:  0.0
+			grid_steps: 16
+			num_bins:   256
+		})
+		{
+			assert false
+		} else {
+			assert_err_code(err, err_invalid_scale)
+		}
+		empty_s := []f64{}
+		if _, _ := calibrate_f64(empty_s, CalibrationConfig{
+			method:     m
+			scheme:     sch_sym
+			min_scale:  0.001
+			grid_steps: 16
+			num_bins:   256
+		})
+		{
+			assert false
+		} else {
+			assert_err_code(err, err_invalid_calibration)
+		}
+		nan_s := [1.0, math.nan(), 2.0]
+		if _, _ := calibrate_f64(nan_s, CalibrationConfig{
+			method:     m
+			scheme:     sch_sym
+			min_scale:  0.001
+			grid_steps: 16
+			num_bins:   256
+		})
+		{
+			assert false
+		} else {
+			assert_err_code(err, err_nan_or_inf)
+		}
+		unsafe { nan_s.free() }
+		inf_s := [1.0, math.inf(-1), 2.0]
+		if _, _ := calibrate_f64(inf_s, CalibrationConfig{
+			method:     m
+			scheme:     sch_sym
+			min_scale:  0.001
+			grid_steps: 16
+			num_bins:   256
+		})
+		{
+			assert false
+		} else {
+			assert_err_code(err, err_nan_or_inf)
+		}
+		unsafe { inf_s.free() }
+	}
+
+	// All-zero uses explicit min_scale floor; constant non-zero gives exact zero-error scale
+	z_s := [0.0, 0.0, 0.0]
+	c_s := [5.0, 5.0, 5.0]
+	one_s := [3.5]
+	neg_s := [-5.0, -2.0, -0.5, 0.0]
+	two_s := [-4.0, -1.0, 0.0, 1.0, 2.0, 20.0]
+	defer {
+		unsafe {
+			z_s.free()
+			c_s.free()
+			one_s.free()
+			neg_s.free()
+			two_s.free()
+		}
+	}
+	for m in hist_methods {
+		sc_z, rep_z := calibrate_f64(z_s, CalibrationConfig{
+			method:     m
+			scheme:     sch_sym
+			min_scale:  0.0025
+			grid_steps: 16
+			num_bins:   256
+		})!
+		assert sc_z.value() == 0.0025 && rep_z.sqnr_db == 0.0
+
+		sc_c, rep_c := calibrate_f64(c_s, CalibrationConfig{
+			method:     m
+			scheme:     sch_u8
+			min_scale:  0.001
+			grid_steps: 16
+			num_bins:   256
+		})!
+		assert sc_c.zero_point() == 0 && math.abs(sc_c.value() - 5.0 / 255.0) < 1e-12
+		assert rep_c.max_abs_error == 0.0
+
+		sc_1, rep_1 := calibrate_f64(one_s, CalibrationConfig{
+			method:     m
+			scheme:     sch_sym
+			min_scale:  0.001
+			grid_steps: 16
+			num_bins:   256
+		})!
+		assert math.abs(sc_1.value() - 3.5 / 127.0) < 1e-12 && rep_1.max_abs_error < 1e-12
+
+		sc_neg, rep_neg := calibrate_f64(neg_s, CalibrationConfig{
+			method:     m
+			scheme:     sch_u8
+			min_scale:  0.001
+			grid_steps: 16
+			num_bins:   256
+		})!
+		assert sc_neg.is_valid() && math.is_finite(rep_neg.mse)
+
+		sc_two, rep_two := calibrate_f64(two_s, CalibrationConfig{
+			method:     m
+			scheme:     sch_i8_aff
+			min_scale:  0.001
+			grid_steps: 32
+			num_bins:   256
+		})!
+		assert sc_two.is_valid() && math.is_finite(rep_two.mse)
+	}
+
+	// Deterministic tie-breaking for .histogram_mse matching .mse_grid (larger threshold wins ties)
+	s_tie := [253.0, 254.0]
+	s_win := [253.0, 253.0, 254.0]
+	defer {
+		unsafe {
+			s_tie.free()
+			s_win.free()
+		}
+	}
+	hm_cfg := CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     sch_sym
+		min_scale:  0.001
+		grid_steps: 128
+		num_bins:   256
+	}
+	sc_tie, _ := calibrate_f64(s_tie, hm_cfg)!
+	assert math.abs(sc_tie.value() - 2.0) < 1e-12
+	sc_win, _ := calibrate_f64(s_win, hm_cfg)!
+	assert sc_win.value() < 2.0
+	assert math.abs(sc_win.value() - 253.0 / 127.0) < 1e-3
+
+	// Scale equivariance under tiny magnitudes ([253, 253, 254] * 2^-600): exact power-of-two
+	// normalization prevents residual squaring underflow so 253 * 2^-600 wins over 254 * 2^-600.
+	pow_tiny := math.ldexp(1.0, -600)
+	tiny_eq := [253.0 * pow_tiny, 253.0 * pow_tiny, 254.0 * pow_tiny]
+	defer {
+		unsafe { tiny_eq.free() }
+	}
+	sc_teq, _ := calibrate_f64(tiny_eq, CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     sch_sym
+		min_scale:  math.ldexp(1.0, -700)
+		grid_steps: 128
+		num_bins:   256
+	})!
+	assert sc_teq.value() < 2.0 * pow_tiny
+	assert math.abs(sc_teq.value() - (253.0 * pow_tiny) / 127.0) < 1e-3 * pow_tiny
+
+	// .trunc bin-mean overshoot regression ([-0.09, 0.09, 0.09]): clamping bin mean to observed
+	// [bin_min, bin_max] prevents 0.09000000000000001 from truncating 0.09 down to 126.
+	sch_trunc := symmetric_i8_scheme(.trunc, .reject)!
+	trunc_s := [-0.09, 0.09, 0.09]
+	defer {
+		unsafe { trunc_s.free() }
+	}
+	sc_tr, rep_tr := calibrate_f64(trunc_s, CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     sch_trunc
+		min_scale:  1e-6
+		grid_steps: 32
+		num_bins:   64
+	})!
+	assert math.abs(sc_tr.value() - 0.09 / 127.0) < 1e-15
+	assert rep_tr.max_abs_error == 0.0
+
+	// .nearest_away closed-form report check on exact half-step inputs [1.5, -1.5]
+	sch_away := symmetric_i8_scheme(.nearest_away, .reject)!
+	away_s := [-2.0, 2.0]
+	defer {
+		unsafe { away_s.free() }
+	}
+	sc_aw, rep_aw := calibrate_f64(away_s, CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     sch_away
+		min_scale:  0.001
+		grid_steps: 16
+		num_bins:   32
+	})!
+	assert math.abs(sc_aw.value() - 2.0 / 127.0) < 1e-12
+	assert rep_aw.max_abs_error < 1e-12 && rep_aw.clipped_count == 0
+
+	// Closed-form KL discriminators:
+	// (a) Symmetric KL tie-break on [127.5, 256.0] (B=256, G=2): both t=128 and t=256 give KL=0 -> t=256 wins.
+	kl_tie := [127.5, 256.0]
+	defer {
+		unsafe { kl_tie.free() }
+	}
+	sc_kl_tie, _ := calibrate_f64(kl_tie, CalibrationConfig{
+		method:     .histogram_kl
+		scheme:     sch_sym
+		min_scale:  0.001
+		grid_steps: 2
+		num_bins:   256
+	})!
+	assert math.abs(sc_kl_tie.value() - 256.0 / 127.0) < 1e-12
+
+	// (b) Signed affine KL window selection (B=512, G=2): central 256-bin window [-127.5, 127.5] has KL=0
+	// while full window has KL>0 -> exact scale=1.0, zp=128 (u8) / zp=0 (i8), clipped_count=6.
+	kl_aff := [-256.0, -254.5, -254.5, -127.5, 127.5, 254.5, 254.5, 256.0]
+	defer {
+		unsafe { kl_aff.free() }
+	}
+	sc_kl_u8, rep_kl_u8 := calibrate_f64(kl_aff, CalibrationConfig{
+		method:     .histogram_kl
+		scheme:     sch_u8
+		min_scale:  0.001
+		grid_steps: 2
+		num_bins:   512
+	})!
+	assert math.abs(sc_kl_u8.value() - 1.0) < 1e-12
+	assert sc_kl_u8.zero_point() == 128
+	assert rep_kl_u8.clipped_count == 7
+	assert math.abs(rep_kl_u8.max_abs_error - 129.0) < 1e-12
+	sc_kl_i8, rep_kl_i8 := calibrate_f64(kl_aff, CalibrationConfig{
+		method:     .histogram_kl
+		scheme:     sch_i8_aff
+		min_scale:  0.001
+		grid_steps: 2
+		num_bins:   512
+	})!
+	assert math.abs(sc_kl_i8.value() - 1.0) < 1e-12
+	assert sc_kl_i8.zero_point() == 0
+	assert rep_kl_i8.clipped_count == 7
+
+	// Large finite-energy inputs via public calibrate_f64 + zero-drift error precedence on [-1e308, 1e308]
+	big_s := [-1e150, -5e149, 0.0, 5e149, 1e150]
+	ext_s := [-1e308, -1e307, 0.0, 1e307, 1e308]
+	welford_s := [1e308, 1e308, 1e308, 1e308, 1e308, -1e308, 1e308, 1e308, 1e308, 1e308]
+	defer {
+		unsafe {
+			big_s.free()
+			ext_s.free()
+			welford_s.free()
+		}
+	}
+	for m in hist_methods {
+		sc_big, rep_big := calibrate_f64(big_s, CalibrationConfig{
+			method:     m
+			scheme:     sch_u8
+			min_scale:  1.0
+			grid_steps: 8
+			num_bins:   512
+		})!
+		assert sc_big.is_valid() && math.is_finite(rep_big.mse)
+	}
+	// Affine [-1e308, 1e308] preserves HEAD error code 66102 (err_invalid_scale) on both minmax and histogram methods
+	if _, _ := calibrate_f64(ext_s, CalibrationConfig{
+		method:    .minmax
+		scheme:    sch_u8
+		min_scale: 1.0
+	})
+	{
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_scale)
+	}
+	if _, _ := calibrate_f64(ext_s, CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     sch_u8
+		min_scale:  1.0
+		grid_steps: 8
+		num_bins:   256
+	})
+	{
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_scale)
+	}
+	// Welford online bin-mean fallback (N * absmax = +Inf) fits exact 1e308 / 127 without sum overflow
+	sc_welf := fit_scale_from_f64(welford_s, CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     sch_sym
+		min_scale:  1.0
+		grid_steps: 8
+		num_bins:   32
+	})!
+	assert math.abs(sc_welf.value() - 1e308 / 127.0) <= 1e295
+
+	// calibrate_f32 and per-channel calibrate_tensor_f64 (including dead all-zero channel + error teardown)
+	f32_s := [f32(-2.0), -0.5, 0.0, 0.5, 1.5, 4.0]
+	defer {
+		unsafe { f32_s.free() }
+	}
+	sc_f32, rep_f32 := calibrate_f32(f32_s, CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     sch_sym
+		min_scale:  0.001
+		grid_steps: 16
+		num_bins:   64
+	})!
+	assert sc_f32.is_valid() && rep_f32.sample_count == 6
+
+	pc_vals := [0.0, 0.0, 0.0, 0.0, -1.0, 0.5, 1.0, 8.0]
+	pc_bad := [0.0, 1.0, 2.0, 3.0, -1.0, math.nan(), 1.0, 8.0]
+	defer {
+		unsafe {
+			pc_vals.free()
+			pc_bad.free()
+		}
+	}
+	mut t_pc := tensor.from_slice[f64](pc_vals, tensor.shape_2d(2, 4)!, .row_major)!
+	mut t_pc_bad := tensor.from_slice[f64](pc_bad, tensor.shape_2d(2, 4)!, .row_major)!
+	defer {
+		t_pc.destroy()
+		t_pc_bad.destroy()
+	}
+	pc_sch := per_channel_symmetric_i8_scheme(0, .nearest_even, .reject)!
+	mut prm_hm, rep_pc_hm := calibrate_tensor_f64(t_pc.as_view()!, CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     pc_sch
+		min_scale:  0.001
+		grid_steps: 16
+		num_bins:   64
+	})!
+	defer {
+		prm_hm.destroy()
+	}
+	assert prm_hm.channel_count() == 2
+	assert prm_hm.scale_at(0)!.value() == 0.001
+	assert prm_hm.scale_at(1)!.value() > 0.001
+	assert rep_pc_hm.sample_count == 8
+
+	mut prm_kl, rep_pc_kl := calibrate_tensor_f64(t_pc.as_view()!, CalibrationConfig{
+		method:     .histogram_kl
+		scheme:     pc_sch
+		min_scale:  0.001
+		grid_steps: 16
+		num_bins:   256
+	})!
+	defer {
+		prm_kl.destroy()
+	}
+	assert prm_kl.scale_at(0)!.value() == 0.001
+	assert rep_pc_kl.sample_count == 8
+
+	// Per-channel late-channel NaN error teardown (0 leaks under -gc none LSan)
+	if _, _ := calibrate_tensor_f64(t_pc_bad.as_view()!, CalibrationConfig{
+		method:     .histogram_mse
+		scheme:     pc_sch
+		min_scale:  0.001
+		grid_steps: 16
+		num_bins:   64
+	})
+	{
+		assert false
+	} else {
+		assert_err_code(err, err_nan_or_inf)
+	}
+}

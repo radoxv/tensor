@@ -45,6 +45,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'memory',
         'kernels',
         'kernels.bits',
+        'kernels.cpu',
         'kernels.numeric',
         'math',
         'math.bits',

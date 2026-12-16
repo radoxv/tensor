@@ -17,7 +17,7 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 
-.PHONY: vmod-shim test fmt vet lsan lint check-imports check-docs ext-probe drift-check drift-gate bridge-provenance check package clean
+.PHONY: vmod-shim test test-gcc fmt vet lsan lint check-imports check-docs ext-probe drift-check drift-gate drift-gate-gcc bridge-provenance check package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -25,6 +25,9 @@ vmod-shim:
 
 test: vmod-shim
 	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/test.py
+
+test-gcc: vmod-shim
+	V='$(V)' VMODULES='$(VMODULES_PATH)' VFLAGS='-cc gcc -cflags "-O2 -ffp-contract=off"' python3 tools/test.py
 
 fmt:
 	'$(V)' fmt -verify $(FMT_TARGETS)
@@ -63,8 +66,8 @@ lsan: vmod-shim
 ext-probe: vmod-shim
 	@tmp=$$(mktemp -d); \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	printf 'module main\nimport base.errors\nimport memory\nimport kernels\nimport tensor\nimport tensor.quantized\nfn probe() ! {\n\tassert tensor.version == \x27$(VERSION)\x27\n\ts := tensor.shape_2d(2, 3)!\n\tmut t := tensor.zeros[f64](s, .row_major)!\n\tdefer { t.destroy() }\n\tv := t.as_view()!\n\ttr := v.transpose_2d()!\n\tassert tr.shape().dim(0)! == 3 && tr.shape().dim(1)! == 2\n\tassert tensor.sum_f64(v, .strict, .reject)! == 0.0\n\tsc := quantized.new_scale(0.5, 0, .i8, .symmetric)!\n\tmut params := quantized.per_tensor_params(sc)!\n\tdefer { params.destroy() }\n\tscheme := quantized.symmetric_i8_scheme(.nearest_even, .reject)!\n\tmut qt := quantized.quantize_f64(v, &params, scheme)!\n\tdefer { qt.destroy() }\n\tassert qt.numel() == 6\n\t_ = memory.version\n\t_ = kernels.version\n}\nfn main() {\n\tprobe() or {\n\t\terrors.destroy_error(err)\n\t\teprintln(\x27ext-probe failed\x27)\n\t\texit(1)\n\t}\n}\n' > "$$tmp/ext_probe.v"; \
-	(cd "$$tmp" && VMODULES='$(VMODULES_PATH)' '$(V)' -W run ext_probe.v && VMODULES='$(VMODULES_PATH)' '$(V)' -W -gc none run ext_probe.v)
+	printf 'module main\nimport base.errors\nimport memory\nimport kernels\nimport tensor\nimport tensor.quantized\nfn probe() ! {\n\tassert tensor.version == \x27$(VERSION)\x27\n\ts := tensor.shape_2d(2, 3)!\n\tmut t := tensor.zeros[f64](s, .row_major)!\n\tdefer { t.destroy() }\n\tv := t.as_view()!\n\ttr := v.transpose_2d()!\n\tassert tr.shape().dim(0)! == 3 && tr.shape().dim(1)! == 2\n\tassert tensor.sum_f64(v, .strict, .reject)! == 0.0\n\tsc := quantized.new_scale(0.5, 0, .i8, .symmetric)!\n\tmut params := quantized.per_tensor_params(sc)!\n\tdefer { params.destroy() }\n\tscheme := quantized.symmetric_i8_scheme(.nearest_even, .reject)!\n\tmut qt := quantized.quantize_f64(v, &params, scheme)!\n\tdefer { qt.destroy() }\n\tassert qt.numel() == 6\n\ti8_arr := [i8(-128), 127, -128, 127]\n\tdefer { unsafe { i8_arr.free() } }\n\tmut ti8 := tensor.from_slice[i8](i8_arr, tensor.shape_1d(4)!, .row_major)!\n\tdefer { ti8.destroy() }\n\tassert quantized.dot_i8_view(ti8.as_view()!, ti8.as_view()!, .checked_i64)!.raw_accum == 65026\n\tcal_s := [-2.0, -0.5, 0.0, 0.5, 2.0]\n\tdefer { unsafe { cal_s.free() } }\n\tcal_sc, _ := quantized.calibrate_f64(cal_s, quantized.CalibrationConfig{ method: .histogram_mse, scheme: scheme, min_scale: 0.001, grid_steps: 16, num_bins: 32 })!\n\tassert cal_sc.is_valid()\n\t_ = memory.version\n\t_ = kernels.version\n}\nfn main() {\n\tprobe() or {\n\t\terrors.destroy_error(err)\n\t\teprintln(\x27ext-probe failed\x27)\n\t\texit(1)\n\t}\n}\n' > "$$tmp/ext_probe.v"; \
+	(cd "$$tmp" && VMODULES='$(VMODULES_PATH)' '$(V)' -W run ext_probe.v && VMODULES='$(VMODULES_PATH)' '$(V)' -W -gc none run ext_probe.v && if command -v gcc >/dev/null 2>&1; then VMODULES='$(VMODULES_PATH)' '$(V)' -W -gc none -cc gcc run ext_probe.v; fi)
 
 lint:
 	@test -n '$(VLINT)' || { echo 'vlint not found in PATH' >&2; exit 2; }
@@ -91,6 +94,19 @@ drift-gate: vmod-shim bridge-provenance
 		DRIFT_RESOLVED=.build/resolved DRIFT_EVENTS=.build/events \
 		DRIFT_MUTANTS=.build/mutants.json DRIFT_MUTATION_EVENTS=.build/mut-events \
 		'$(V)' -W -gc none test tools/drift/tests
+	'$(DRIFT)' gate .drift/contracts --events .build/events \
+		--mutants .build/mutants.json --mutation-events .build/mut-events --explain
+
+drift-gate-gcc: vmod-shim bridge-provenance
+	@test -n '$(DRIFT)' || { echo 'drift not found in PATH' >&2; exit 2; }
+	@rm -rf .build/events .build/mut-events .build/resolved
+	@mkdir -p .build/resolved .build/events .build/mut-events
+	'$(DRIFT)' show .drift/contracts --as json --out .build/resolved >/dev/null
+	'$(DRIFT)' mutants .drift/contracts --out .build/mutants.json >/dev/null
+	VJOBS=1 VMODULES='$(VMODULES_PATH):$(CURDIR)/tools/drift/bridges' DRIFT_CLI='$(DRIFT)' \
+		DRIFT_RESOLVED=.build/resolved DRIFT_EVENTS=.build/events \
+		DRIFT_MUTANTS=.build/mutants.json DRIFT_MUTATION_EVENTS=.build/mut-events \
+		'$(V)' -W -gc none -cc gcc -cflags '-O2 -ffp-contract=off' test tools/drift/tests
 	'$(DRIFT)' gate .drift/contracts --events .build/events \
 		--mutants .build/mutants.json --mutation-events .build/mut-events --explain
 

@@ -89,12 +89,12 @@ packing, quantized dot/GEMV), both verified leak-free with `make lsan`.
 | Module | Import | Summary |
 | :--- | :--- | :--- |
 | [Tensor](docs/modules/tensor.md) | `import tensor` | `DType`, `Device`, `Shape` broadcasting, `TensorLayout`, `TensorView[T]`/`TensorMutView[T]`, `Tensor[T]`, DLPack v1.0 C-ABI, strided ops |
-| [Quantized](docs/modules/quantized.md) | `import tensor.quantized` | `Scale`/`QuantParams`, `QuantizedTensor`, `CalibrationReport`, CRC32C `PackedWeights` (`q8_0_v1`, `q4_0_v1`), `QuantizedDotResult` and packed GEMV |
+| [Quantized](docs/modules/quantized.md) | `import tensor.quantized` | `Scale`/`QuantParams`, `QuantizedTensor`, measured-error & histogram calibration (`CalibrationReport`), CRC32C `PackedWeights` (`q8_0_v1`, `q4_0_v1`), widening `i8` dot (`dot_i8_raw`/`dot_i8_view`) and packed GEMV |
 
 ## Scope & Limits
 
-- **CPU execution only in `v0.1.1`:** non-CPU `DeviceType` tags (`.cuda`, `.vulkan`, `.metal`, `.rocm`, `.opencl`, `.webgpu`) exist as typed DLPack descriptors; CPU compute rejects them with `err_unsupported_device`.
-- **64-bit little-endian DLPack ABI:** `DLManagedTensorVersioned` layouts are verified on Linux x86-64 and Windows x64; 32-bit C-ABI targets are unsupported in `v0.1.1`.
+- **CPU execution only in `v0.2.0`:** non-CPU `DeviceType` tags (`.cuda`, `.vulkan`, `.metal`, `.rocm`, `.opencl`, `.webgpu`) exist as typed DLPack descriptors; CPU compute rejects them with `err_unsupported_device`.
+- **64-bit little-endian DLPack ABI:** `DLManagedTensorVersioned` layouts are verified on Linux x86-64 and Windows x64; 32-bit C-ABI targets are unsupported in `v0.2.0`.
 - **Runtime view lifetimes:** V has no compile-time borrow checker; view lifetimes and single-owner `destroy()` are runtime contracts checked by tests and sanitizers.
 
 ## Documentation
@@ -107,8 +107,8 @@ packing, quantized dot/GEMV), both verified leak-free with `make lsan`.
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 52
-cases, all owner-approved). Install `base`, `memory`, and `kernels` in
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 55
+cases). Install `base`, `memory`, and `kernels` in
 `~/.vmodules` or as sibling checkouts.
 
 ```sh
