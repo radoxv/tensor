@@ -2,6 +2,10 @@
 
 All notable changes to `radoxv/tensor` are documented in this file.
 
+## [Unreleased]
+
+- Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
+
 ## 0.2.1
 - `tensor` (`view.v`, `dlpack.v`): Guard physical span and effective-address `u64` arithmetic in `views_overlap`, `check_tensor_overlap`, `as_memory_view`, `as_memory_mut_view`, `export_dlpack_borrowed`, and `unsafe_view_from_dlpack` with `memory.checked_mul_u64`/`checked_add_u64` so extreme offsets, `storage_elems`, or exclusive end addresses fail closed (`true` in `views_overlap`, `err_overflow` elsewhere) without wrapping modulo `2^64`, while preserving nil-data precedence on DLPack imports.
 - `tensor` (`layout.v`, `dlpack.v`): Skip the unused outermost running-product multiplication in `contiguous_layout`, `reshape_view`, and null-stride `unsafe_view_from_dlpack` (preventing spurious `err_overflow` on empty shapes with a huge outer dimension while still rejecting genuine inner-suffix stride overflow); validate all axis bounds in `TensorLayout.offset_of` before strided offset arithmetic; and avoid spurious `err_overflow` in `TensorLayout.slice_axis` and `TensorLayout.flip_axis` on length-1 or empty-layout unreachable strides.
