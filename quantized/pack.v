@@ -188,7 +188,7 @@ mut:
 	valid       bool
 }
 
-fn pack_from_flat_f64(flat []f64, shp tensor.Shape, cfg PackConfig) !PackedWeights {
+fn pack_from_flat_f64_ptr(flat &f64, shp tensor.Shape, cfg PackConfig) !PackedWeights {
 	numel := shp.numel()
 	blk_count := pack_block_count(numel, cfg.block_size)
 	blk_bytes := pack_block_byte_size(cfg.format, cfg.block_size)
@@ -205,29 +205,27 @@ fn pack_from_flat_f64(flat []f64, shp tensor.Shape, cfg PackConfig) !PackedWeigh
 	if total_wire > u64(max_int) - u64(64) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'encoded packed size exceeds max_int')
 	}
+	hdr_len_i := int(hdr_len)
+	mut hdr := []u8{len: hdr_len_i}
+	defer {
+		unsafe { hdr.free() }
+	}
+	hdr[0] = pack_magic[0]
+	hdr[1] = pack_magic[1]
+	hdr[2] = pack_magic[2]
+	hdr[3] = pack_magic[3]
+	write_u16_le(mut hdr, 4, pack_format_version)
+	write_u16_le(mut hdr, 6, u16(cfg.format))
+	write_u32_le(mut hdr, 8, cfg.block_size)
+	write_u32_le(mut hdr, 12, u32(shp.rank()))
+	for i in 0 .. shp.rank() {
+		d := shp.dim(i) or { return translate_lower_error(err) }
+		write_u64_le(mut hdr, 16 + i * 8, u64(d))
+	}
+	mut crc := bits.crc32c_init()
+	crc = bits.crc32c_update(crc, hdr)
 	if payload_len == 0 {
-		hdr_len_i := int(hdr_len)
-		mut wire := []u8{len: hdr_len_i}
-		for i in 0 .. hdr_len_i {
-			wire[i] = 0
-		}
-		wire[0] = pack_magic[0]
-		wire[1] = pack_magic[1]
-		wire[2] = pack_magic[2]
-		wire[3] = pack_magic[3]
-		write_u16_le(mut wire, 4, pack_format_version)
-		write_u16_le(mut wire, 6, u16(cfg.format))
-		write_u32_le(mut wire, 8, cfg.block_size)
-		write_u32_le(mut wire, 12, u32(shp.rank()))
-		for i in 0 .. shp.rank() {
-			d := shp.dim(i) or {
-				unsafe { wire.free() }
-				return translate_lower_error(err)
-			}
-			write_u64_le(mut wire, 16 + i * 8, u64(d))
-		}
-		checksum := bits.crc32c(wire)
-		unsafe { wire.free() }
+		checksum := bits.crc32c_finalize(crc)
 		return PackedWeights{
 			has_buf:     false
 			fmt:         cfg.format
@@ -240,26 +238,13 @@ fn pack_from_flat_f64(flat []f64, shp tensor.Shape, cfg PackConfig) !PackedWeigh
 			valid:       true
 		}
 	}
-	hdr_len_i := int(hdr_len)
-	mut wire := []u8{len: hdr_len_i + int(payload_len)}
-	for i in 0 .. hdr_len_i + int(payload_len) {
-		wire[i] = 0
+	mut buf := memory.buffer[u8](int(payload_len)) or { return translate_lower_error(err) }
+	b_addr := buf.address() or {
+		buf.destroy()
+		return translate_lower_error(err)
 	}
-	wire[0] = pack_magic[0]
-	wire[1] = pack_magic[1]
-	wire[2] = pack_magic[2]
-	wire[3] = pack_magic[3]
-	write_u16_le(mut wire, 4, pack_format_version)
-	write_u16_le(mut wire, 6, u16(cfg.format))
-	write_u32_le(mut wire, 8, cfg.block_size)
-	write_u32_le(mut wire, 12, u32(shp.rank()))
-	for i in 0 .. shp.rank() {
-		d := shp.dim(i) or {
-			unsafe { wire.free() }
-			return translate_lower_error(err)
-		}
-		write_u64_le(mut wire, 16 + i * 8, u64(d))
-	}
+	b_ptr := unsafe { &u8(voidptr(b_addr)) }
+	mut blk_buf := []u8{len: int(blk_bytes)}
 	bsize := int(cfg.block_size)
 	qmax_denom := if cfg.format == .q8_0_v1 { 127.0 } else { 7.0 }
 	for b := u64(0); b < blk_count; b++ {
@@ -270,28 +255,28 @@ fn pack_from_flat_f64(flat []f64, shp tensor.Shape, cfg PackConfig) !PackedWeigh
 		}
 		mut absmax := 0.0
 		for i := start; i < end; i++ {
-			av := math.abs(flat[i])
+			av := math.abs(unsafe { flat[i] })
 			if av > absmax {
 				absmax = av
 			}
 		}
 		s32 := f32(math.max(absmax / qmax_denom, cfg.min_scale))
 		validate_f32_scale(s32) or {
-			unsafe { wire.free() }
+			unsafe { blk_buf.free() }
+			buf.destroy()
 			return err
 		}
 		s64 := f64(s32)
-		boff := hdr_len_i + int(b * blk_bytes)
-		write_u32_le(mut wire, boff, mbits.f32_bits(s32))
+		write_u32_le(mut blk_buf, 0, mbits.f32_bits(s32))
 		if cfg.format == .q8_0_v1 {
 			for j in 0 .. bsize {
 				idx := start + j
 				qv := if idx < end {
-					u8(quantize_pack_q8(flat[idx], s64, cfg.rounding))
+					u8(quantize_pack_q8(unsafe { flat[idx] }, s64, cfg.rounding))
 				} else {
 					u8(0)
 				}
-				wire[boff + 4 + j] = qv
+				blk_buf[4 + j] = qv
 			}
 		} else {
 			half := bsize / 2
@@ -299,32 +284,28 @@ fn pack_from_flat_f64(flat []f64, shp tensor.Shape, cfg PackConfig) !PackedWeigh
 				i0 := start + 2 * j
 				i1 := i0 + 1
 				n0 := if i0 < end {
-					quantize_pack_q4_nibble(flat[i0], s64, cfg.rounding)
+					quantize_pack_q4_nibble(unsafe { flat[i0] }, s64, cfg.rounding)
 				} else {
 					u8(8)
 				}
 				n1 := if i1 < end {
-					quantize_pack_q4_nibble(flat[i1], s64, cfg.rounding)
+					quantize_pack_q4_nibble(unsafe { flat[i1] }, s64, cfg.rounding)
 				} else {
 					u8(8)
 				}
-				wire[boff + 4 + j] = (n0 & 0x0f) | ((n1 & 0x0f) << 4)
+				blk_buf[4 + j] = (n0 & 0x0f) | ((n1 & 0x0f) << 4)
+			}
+		}
+		crc = bits.crc32c_update(crc, blk_buf)
+		boff := b * blk_bytes
+		for k in 0 .. int(blk_bytes) {
+			unsafe {
+				b_ptr[boff + u64(k)] = blk_buf[k]
 			}
 		}
 	}
-	checksum := bits.crc32c(wire)
-	mut buf := memory.buffer[u8](int(payload_len)) or {
-		unsafe { wire.free() }
-		return translate_lower_error(err)
-	}
-	for i in 0 .. int(payload_len) {
-		buf.set(i, wire[hdr_len_i + i]) or {
-			unsafe { wire.free() }
-			buf.destroy()
-			return translate_lower_error(err)
-		}
-	}
-	unsafe { wire.free() }
+	unsafe { blk_buf.free() }
+	checksum := bits.crc32c_finalize(crc)
 	return PackedWeights{
 		buf:         buf
 		has_buf:     true
@@ -339,6 +320,64 @@ fn pack_from_flat_f64(flat []f64, shp tensor.Shape, cfg PackConfig) !PackedWeigh
 	}
 }
 
+fn fill_pack_flat_f64(f_ptr &f64, v tensor.TensorView[f64], shp tensor.Shape) ! {
+	mut dst := unsafe { f_ptr }
+	mut coords := []i64{len: shp.rank()}
+	defer {
+		unsafe { coords.free() }
+	}
+	mut idx := 0
+	for {
+		val := view_at_coords_f64(v, coords)!
+		if !math.is_finite(val) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite input in pack_f64')
+		}
+		unsafe {
+			dst[idx] = val
+		}
+		idx++
+		if !c_order_advance_i64(shp, mut coords) {
+			break
+		}
+	}
+}
+
+fn fill_pack_flat_f32(f_ptr &f64, v tensor.TensorView[f32], shp tensor.Shape) ! {
+	mut dst := unsafe { f_ptr }
+	mut coords := []i64{len: shp.rank()}
+	defer {
+		unsafe { coords.free() }
+	}
+	mut idx := 0
+	for {
+		val := f64(view_at_coords_f32(v, coords)!)
+		if !math.is_finite(val) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite input in pack_f32')
+		}
+		unsafe {
+			dst[idx] = val
+		}
+		idx++
+		if !c_order_advance_i64(shp, mut coords) {
+			break
+		}
+	}
+}
+
+fn pack_with_flat_buf_f64(mut flat_buf memory.Buffer[f64], v tensor.TensorView[f64], shp tensor.Shape, cfg PackConfig) !PackedWeights {
+	f_addr := flat_buf.address() or { return translate_lower_error(err) }
+	f_ptr := unsafe { &f64(voidptr(f_addr)) }
+	fill_pack_flat_f64(f_ptr, v, shp)!
+	return pack_from_flat_f64_ptr(f_ptr, shp, cfg)
+}
+
+fn pack_with_flat_buf_f32(mut flat_buf memory.Buffer[f64], v tensor.TensorView[f32], shp tensor.Shape, cfg PackConfig) !PackedWeights {
+	f_addr := flat_buf.address() or { return translate_lower_error(err) }
+	f_ptr := unsafe { &f64(voidptr(f_addr)) }
+	fill_pack_flat_f32(f_ptr, v, shp)!
+	return pack_from_flat_f64_ptr(f_ptr, shp, cfg)
+}
+
 // pack_f64 quantizes and packs a CPU TensorView[f64] into blockwise PackedWeights.
 pub fn pack_f64(v tensor.TensorView[f64], cfg PackConfig) !PackedWeights {
 	if !v.is_valid() {
@@ -351,29 +390,14 @@ pub fn pack_f64(v tensor.TensorView[f64], cfg PackConfig) !PackedWeights {
 	shp := v.shape()
 	n := shp.numel()
 	n_u := check_scratch_cap(n, u64(sizeof(f64)))!
-	mut flat := []f64{len: int(n_u)}
+	if n == 0 {
+		return pack_from_flat_f64_ptr(unsafe { &f64(nil) }, shp, cfg)
+	}
+	mut flat_buf := memory.buffer[f64](int(n_u)) or { return translate_lower_error(err) }
 	defer {
-		unsafe { flat.free() }
+		flat_buf.destroy()
 	}
-	if n > 0 {
-		mut coords := []i64{len: shp.rank()}
-		defer {
-			unsafe { coords.free() }
-		}
-		mut idx := 0
-		for {
-			val := view_at_coords_f64(v, coords)!
-			if !math.is_finite(val) {
-				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite input in pack_f64')
-			}
-			flat[idx] = val
-			idx++
-			if !c_order_advance_i64(shp, mut coords) {
-				break
-			}
-		}
-	}
-	return pack_from_flat_f64(flat, shp, cfg)
+	return pack_with_flat_buf_f64(mut flat_buf, v, shp, cfg)
 }
 
 // pack_f32 quantizes and packs a CPU TensorView[f32] into blockwise PackedWeights.
@@ -388,29 +412,14 @@ pub fn pack_f32(v tensor.TensorView[f32], cfg PackConfig) !PackedWeights {
 	shp := v.shape()
 	n := shp.numel()
 	n_u := check_scratch_cap(n, u64(sizeof(f64)))!
-	mut flat := []f64{len: int(n_u)}
+	if n == 0 {
+		return pack_from_flat_f64_ptr(unsafe { &f64(nil) }, shp, cfg)
+	}
+	mut flat_buf := memory.buffer[f64](int(n_u)) or { return translate_lower_error(err) }
 	defer {
-		unsafe { flat.free() }
+		flat_buf.destroy()
 	}
-	if n > 0 {
-		mut coords := []i64{len: shp.rank()}
-		defer {
-			unsafe { coords.free() }
-		}
-		mut idx := 0
-		for {
-			val := f64(view_at_coords_f32(v, coords)!)
-			if !math.is_finite(val) {
-				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite input in pack_f32')
-			}
-			flat[idx] = val
-			idx++
-			if !c_order_advance_i64(shp, mut coords) {
-				break
-			}
-		}
-	}
-	return pack_from_flat_f64(flat, shp, cfg)
+	return pack_with_flat_buf_f32(mut flat_buf, v, shp, cfg)
 }
 
 // pack_quantized packs a validated QuantizedTensor into blockwise PackedWeights.
@@ -755,21 +764,56 @@ pub fn (pw &PackedWeights) encode_bytes() !memory.Buffer[u8] {
 	if total > u64(max_int) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'encoded size exceeds max_int')
 	}
-	mut tmp := []u8{len: int(total)}
-	defer {
-		unsafe { tmp.free() }
-	}
-	_ = pw.encode_into(mut tmp)!
 	mut out := memory.buffer[u8](int(total)) or { return translate_lower_error(err) }
-	mut ok := false
-	defer {
-		if !ok {
+	rank := pw.shp.rank()
+	hdr_len := int(pack_header_bytes(rank))
+	mut hdr := []u8{len: hdr_len}
+	hdr[0] = pack_magic[0]
+	hdr[1] = pack_magic[1]
+	hdr[2] = pack_magic[2]
+	hdr[3] = pack_magic[3]
+	write_u16_le(mut hdr, 4, pw.ver)
+	write_u16_le(mut hdr, 6, u16(pw.fmt))
+	write_u32_le(mut hdr, 8, pw.blk_size)
+	write_u32_le(mut hdr, 12, u32(rank))
+	for i in 0 .. rank {
+		d := pw.shp.dim(i) or {
+			unsafe { hdr.free() }
 			out.destroy()
+			return translate_lower_error(err)
+		}
+		write_u64_le(mut hdr, 16 + i * 8, u64(d))
+	}
+	o_addr := out.address() or {
+		unsafe { hdr.free() }
+		out.destroy()
+		return translate_lower_error(err)
+	}
+	o_ptr := unsafe { &u8(voidptr(o_addr)) }
+	for i in 0 .. hdr_len {
+		unsafe {
+			o_ptr[i] = hdr[i]
 		}
 	}
-	for i in 0 .. int(total) {
-		out.set(i, tmp[i]) or { return translate_lower_error(err) }
+	unsafe { hdr.free() }
+	if pw.has_buf && pw.payload_len > 0 {
+		p_addr := pw.buf.address() or {
+			out.destroy()
+			return translate_lower_error(err)
+		}
+		p_ptr := unsafe { &u8(voidptr(p_addr)) }
+		for i := u64(0); i < pw.payload_len; i++ {
+			unsafe {
+				o_ptr[u64(hdr_len) + i] = p_ptr[i]
+			}
+		}
 	}
-	ok = true
+	crc_off := u64(hdr_len) + pw.payload_len
+	unsafe {
+		o_ptr[crc_off] = u8(pw.checksum & 0xff)
+		o_ptr[crc_off + 1] = u8((pw.checksum >> 8) & 0xff)
+		o_ptr[crc_off + 2] = u8((pw.checksum >> 16) & 0xff)
+		o_ptr[crc_off + 3] = u8((pw.checksum >> 24) & 0xff)
+	}
 	return out
 }

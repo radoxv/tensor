@@ -368,13 +368,20 @@ fn dot_quantized_with_mask(a &QuantizedTensor, b &QuantizedTensor, accum AccumPo
 			ovf += ovf_d
 		}
 	}
-	// Exact exponent-combined scaling (math.frexp/ldexp) avoids order-dependent intermediate overflow/underflow.
+	// Symmetric compensated exponent-combined scaling (math.frexp/fma/ldexp) ensures exact
+	// operand-order commutativity and avoids spurious double-rounding overflow near max_f64.
 	mut val := 0.0
 	if acc != 0 {
+		s_lo := if sa.value() <= sb.value() { sa.value() } else { sb.value() }
+		s_hi := if sa.value() <= sb.value() { sb.value() } else { sa.value() }
 		mr, er := math.frexp(f64(acc))
-		ma, ea := math.frexp(sa.value())
-		mb, eb := math.frexp(sb.value())
-		val = math.ldexp(mr * ma * mb, er + ea + eb)
+		ma, ea := math.frexp(s_lo)
+		mb, eb := math.frexp(s_hi)
+		p_ab := ma * mb
+		e_ab := math.fma(ma, mb, -p_ab)
+		hi := p_ab * mr
+		lo := math.fma(p_ab, mr, -hi) + e_ab * mr
+		val = math.ldexp(hi + lo, er + ea + eb)
 	}
 	if !math.is_finite(val) {
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite dot_quantized result')

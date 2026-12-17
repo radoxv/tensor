@@ -222,6 +222,39 @@ fn layout_offset_coords(l TensorLayout, coords [16]i64) i64 {
 	return acc
 }
 
+fn checked_eff_addr[T](ptr &T, off i64) !u64 {
+	if off < 0 {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'negative element offset')
+	}
+	byte_off := memory.checked_mul_u64(u64(off), u64(sizeof(T))) or {
+		return translate_memory_error(err)
+	}
+	return memory.checked_add_u64(u64(ptr), byte_off) or { return translate_memory_error(err) }
+}
+
+fn checked_byte_span[T](ptr &T, min_off i64, max_off i64) !(u64, u64) {
+	if min_off < 0 || max_off < min_off {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'invalid layout offset span')
+	}
+	elem_sz := u64(sizeof(T))
+	start_off := memory.checked_mul_u64(u64(min_off), elem_sz) or {
+		return translate_memory_error(err)
+	}
+	end_elems := memory.checked_add_u64(u64(max_off), u64(1)) or {
+		return translate_memory_error(err)
+	}
+	end_off := memory.checked_mul_u64(end_elems, elem_sz) or {
+		return translate_memory_error(err)
+	}
+	start := memory.checked_add_u64(u64(ptr), start_off) or {
+		return translate_memory_error(err)
+	}
+	end := memory.checked_add_u64(u64(ptr), end_off) or {
+		return translate_memory_error(err)
+	}
+	return start, end
+}
+
 // views_overlap reports whether two validated CPU TensorView[T] values overlap in physical memory.
 // Returns false for empty or invalid views (0 heap allocations; safe under -gc none without narrow Result).
 pub fn views_overlap[T](a TensorView[T], b TensorView[T]) bool {
@@ -244,11 +277,14 @@ pub fn views_overlap[T](a TensorView[T], b TensorView[T]) bool {
 		errors.destroy_error(err)
 		return true
 	}
-	elem_sz := u64(sizeof(T))
-	a_start := u64(a.ptr) + u64(a_min) * elem_sz
-	a_end := u64(a.ptr) + u64(a_max + 1) * elem_sz
-	b_start := u64(b.ptr) + u64(b_min) * elem_sz
-	b_end := u64(b.ptr) + u64(b_max + 1) * elem_sz
+	a_start, a_end := checked_byte_span[T](a.ptr, a_min, a_max) or {
+		errors.destroy_error(err)
+		return true
+	}
+	b_start, b_end := checked_byte_span[T](b.ptr, b_min, b_max) or {
+		errors.destroy_error(err)
+		return true
+	}
 	return a_start < b_end && b_start < a_end
 }
 
@@ -263,11 +299,8 @@ fn check_tensor_overlap[T](dst TensorMutView[T], src TensorView[T], policy memor
 	d_max := dst.layout.max_offset()!
 	s_min := src.layout.min_offset()!
 	s_max := src.layout.max_offset()!
-	elem_sz := u64(sizeof(T))
-	d_start := u64(dst.ptr) + u64(d_min) * elem_sz
-	d_end := u64(dst.ptr) + u64(d_max + 1) * elem_sz
-	s_start := u64(src.ptr) + u64(s_min) * elem_sz
-	s_end := u64(src.ptr) + u64(s_max + 1) * elem_sz
+	d_start, d_end := checked_byte_span[T](dst.ptr, d_min, d_max)!
+	s_start, s_end := checked_byte_span[T](src.ptr, s_min, s_max)!
 	overlaps := d_start < s_end && s_start < d_end
 	if !overlaps {
 		return
@@ -278,8 +311,8 @@ fn check_tensor_overlap[T](dst TensorMutView[T], src TensorView[T], policy memor
 	if !dst.shape().equals(src.shape()) || src.layout.has_internal_overlap() {
 		return errors.new_literal(err_overlap_denied, .conflict, 'non-identical overlapping views denied even under allow_overlap')
 	}
-	d_eff := u64(dst.ptr) + u64(dst.layout.off) * elem_sz
-	s_eff := u64(src.ptr) + u64(src.layout.off) * elem_sz
+	d_eff := checked_eff_addr[T](dst.ptr, dst.layout.off)!
+	s_eff := checked_eff_addr[T](src.ptr, src.layout.off)!
 	if d_eff != s_eff {
 		return errors.new_literal(err_overlap_denied, .conflict, 'shifted overlapping views denied even under allow_overlap')
 	}
@@ -517,7 +550,11 @@ pub fn (v TensorView[T]) as_memory_view() !memory.View[T] {
 	if n > u64(max_int) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'view length exceeds max_int')
 	}
-	eff_addr := u64(v.ptr) + u64(v.layout.off) * u64(sizeof(T))
+	eff_addr := checked_eff_addr[T](v.ptr, v.layout.off)!
+	span_bytes := memory.checked_mul_u64(n, u64(sizeof(T))) or {
+		return translate_memory_error(err)
+	}
+	_ = memory.checked_add_u64(eff_addr, span_bytes) or { return translate_memory_error(err) }
 	return unsafe {
 		memory.unsafe_view_from_ptr[T](voidptr(eff_addr), int(n), memory.align_of[T]())
 	} or { return translate_memory_error(err) }
@@ -547,12 +584,14 @@ pub fn (v TensorView[T]) copy_into(mut dst TensorMutView[T], policy memory.Alias
 		return 0
 	}
 	if v.is_c_contiguous() && dst.is_c_contiguous() {
-		s_eff := u64(v.ptr) + u64(v.layout.off) * u64(sizeof(T))
-		d_eff := u64(dst.ptr) + u64(dst.layout.off) * u64(sizeof(T))
+		s_eff := checked_eff_addr[T](v.ptr, v.layout.off)!
+		d_eff := checked_eff_addr[T](dst.ptr, dst.layout.off)!
 		if d_eff == s_eff {
 			return v.numel()
 		}
-		n_bytes := v.numel() * u64(sizeof(T))
+		n_bytes := memory.checked_mul_u64(v.numel(), u64(sizeof(T))) or {
+			return translate_memory_error(err)
+		}
 		if n_bytes <= u64(max_int) {
 			s_ptr := unsafe { &u8(voidptr(s_eff)) }
 			d_ptr := unsafe { &u8(voidptr(d_eff)) }
@@ -876,7 +915,11 @@ pub fn (mut v TensorMutView[T]) as_memory_mut_view() !memory.MutView[T] {
 	if n > u64(max_int) {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'mutable view length exceeds max_int')
 	}
-	eff_addr := u64(v.ptr) + u64(v.layout.off) * u64(sizeof(T))
+	eff_addr := checked_eff_addr[T](v.ptr, v.layout.off)!
+	span_bytes := memory.checked_mul_u64(n, u64(sizeof(T))) or {
+		return translate_memory_error(err)
+	}
+	_ = memory.checked_add_u64(eff_addr, span_bytes) or { return translate_memory_error(err) }
 	return unsafe {
 		memory.unsafe_mut_view_from_ptr[T](voidptr(eff_addr), int(n), memory.align_of[T]())
 	} or { return translate_memory_error(err) }

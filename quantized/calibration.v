@@ -3,6 +3,7 @@ module quantized
 import base.errors
 import kernels.numeric
 import math
+import memory
 import tensor
 
 // CalibrationMethod selects how quantization range is fitted from samples. Zero value .unset fails closed.
@@ -87,12 +88,16 @@ pub:
 	sqnr_db       f64
 }
 
-fn heapsort_f64_inplace(mut a []f64) {
-	n := a.len
+struct F64Span {
+	ptr &f64 = unsafe { nil }
+	len int
+}
+
+fn heapsort_f64_ptr(ptr &f64, n int) {
 	if n <= 1 {
 		return
 	}
-	// Build max-heap
+	mut a := unsafe { ptr }
 	for start := n / 2 - 1; start >= 0; start-- {
 		mut root := start
 		for {
@@ -101,27 +106,30 @@ fn heapsort_f64_inplace(mut a []f64) {
 				break
 			}
 			mut swap_idx := root
-			if a[swap_idx] < a[left] {
+			if unsafe { a[swap_idx] < a[left] } {
 				swap_idx = left
 			}
 			right := left + 1
-			if right < n && a[swap_idx] < a[right] {
+			if right < n && unsafe { a[swap_idx] < a[right] } {
 				swap_idx = right
 			}
 			if swap_idx == root {
 				break
 			}
-			tmp := a[root]
-			a[root] = a[swap_idx]
-			a[swap_idx] = tmp
+			tmp := unsafe { a[root] }
+			unsafe {
+				a[root] = a[swap_idx]
+				a[swap_idx] = tmp
+			}
 			root = swap_idx
 		}
 	}
-	// Extract elements
 	for end := n - 1; end > 0; end-- {
-		tmp := a[0]
-		a[0] = a[end]
-		a[end] = tmp
+		tmp := unsafe { a[0] }
+		unsafe {
+			a[0] = a[end]
+			a[end] = tmp
+		}
 		mut root := 0
 		for {
 			left := 2 * root + 1
@@ -129,37 +137,45 @@ fn heapsort_f64_inplace(mut a []f64) {
 				break
 			}
 			mut swap_idx := root
-			if a[swap_idx] < a[left] {
+			if unsafe { a[swap_idx] < a[left] } {
 				swap_idx = left
 			}
 			right := left + 1
-			if right < end && a[swap_idx] < a[right] {
+			if right < end && unsafe { a[swap_idx] < a[right] } {
 				swap_idx = right
 			}
 			if swap_idx == root {
 				break
 			}
-			t := a[root]
-			a[root] = a[swap_idx]
-			a[swap_idx] = t
+			t := unsafe { a[root] }
+			unsafe {
+				a[root] = a[swap_idx]
+				a[swap_idx] = t
+			}
 			root = swap_idx
 		}
 	}
 }
 
-fn percentile_linear(sorted []f64, p f64) f64 {
-	n := sorted.len
+fn heapsort_f64_inplace(mut a []f64) {
+	if a.len <= 1 {
+		return
+	}
+	heapsort_f64_ptr(unsafe { &a[0] }, a.len)
+}
+
+fn percentile_linear_ptr(sorted &f64, n int, p f64) f64 {
 	if n == 1 {
-		return sorted[0]
+		return unsafe { sorted[0] }
 	}
 	idx := (p / 100.0) * f64(n - 1)
 	lo_i := int(math.floor(idx))
 	hi_i := int(math.ceil(idx))
 	if lo_i == hi_i {
-		return sorted[lo_i]
+		return unsafe { sorted[lo_i] }
 	}
 	frac := idx - f64(lo_i)
-	return sorted[lo_i] * (1.0 - frac) + sorted[hi_i] * frac
+	return unsafe { sorted[lo_i] * (1.0 - frac) + sorted[hi_i] * frac }
 }
 
 fn fit_range_to_scale(lo_in f64, hi_in f64, absmax_in f64, cfg CalibrationConfig) !Scale {
@@ -190,15 +206,64 @@ fn fit_range_to_scale(lo_in f64, hi_in f64, absmax_in f64, cfg CalibrationConfig
 	return new_scale(s_val, zp_i, cfg.scheme.dtype, .affine)
 }
 
-fn measure_mse_sum(samples []f64, sc Scale, rounding QuantRounding) !f64 {
-	mut mse_acc := numeric.new_accumulator(.reject) or { return translate_lower_error(err) }
-	for x in samples {
+struct CanonicalMse {
+	mantissa f64
+	exp      int
+	is_zero  bool
+	valid    bool
+}
+
+@[inline]
+fn mse_canonical_le(a CanonicalMse, b CanonicalMse) bool {
+	if a.is_zero {
+		return true
+	}
+	if b.is_zero {
+		return false
+	}
+	return a.exp < b.exp || (a.exp == b.exp && a.mantissa <= b.mantissa)
+}
+
+fn measure_mse_canonical(samples F64Span, sc Scale, rounding QuantRounding) !CanonicalMse {
+	mut max_diff := 0.0
+	for i := 0; i < samples.len; i++ {
+		x := unsafe { samples.ptr[i] }
 		q := sc.quantize_scalar(x, rounding, .reject)!
 		dq := sc.dequantize_scalar(q)!
-		diff := dq - x
-		mse_acc.add(diff * diff) or { return translate_lower_error(err) }
+		d := math.abs(dq - x)
+		if d > max_diff {
+			max_diff = d
+		}
 	}
-	return mse_acc.sum() or { return translate_lower_error(err) }
+	if max_diff == 0.0 {
+		return CanonicalMse{
+			is_zero: true
+			valid:   true
+		}
+	}
+	_, err_exp := math.frexp(max_diff)
+	mut mse_acc := numeric.new_accumulator(.reject) or { return translate_lower_error(err) }
+	for i := 0; i < samples.len; i++ {
+		x := unsafe { samples.ptr[i] }
+		q := sc.quantize_scalar(x, rounding, .reject)!
+		dq := sc.dequantize_scalar(q)!
+		scaled_diff := math.ldexp(dq - x, -err_exp)
+		mse_acc.add(scaled_diff * scaled_diff) or { return translate_lower_error(err) }
+	}
+	sum := mse_acc.sum() or { return translate_lower_error(err) }
+	if sum == 0.0 {
+		return CanonicalMse{
+			is_zero: true
+			valid:   true
+		}
+	}
+	m, e := math.frexp(sum)
+	return CanonicalMse{
+		mantissa: m
+		exp:      2 * err_exp + e
+		is_zero:  false
+		valid:    true
+	}
 }
 
 @[inline]
@@ -216,36 +281,68 @@ fn hist_clamp_bin(b_f f64, num_bins int) int {
 	return 0
 }
 
-fn measure_histogram_mse_sum(active_cnt []f64, active_mean []f64, sc Scale, rounding QuantRounding, norm_exp int) !f64 {
+fn measure_histogram_mse_canonical(active_cnt []f64, active_mean []f64, sc Scale, rounding QuantRounding) !CanonicalMse {
+	mut max_diff := 0.0
+	for j in 0 .. active_cnt.len {
+		mu := active_mean[j]
+		q := sc.quantize_scalar(mu, rounding, .reject)!
+		dq := sc.dequantize_scalar(q)!
+		d := math.abs(dq - mu)
+		if !math.is_finite(d) {
+			return CanonicalMse{}
+		}
+		if d > max_diff {
+			max_diff = d
+		}
+	}
+	if max_diff == 0.0 {
+		return CanonicalMse{
+			is_zero: true
+			valid:   true
+		}
+	}
+	_, err_exp := math.frexp(max_diff)
 	mut mse_acc := numeric.new_accumulator(.reject) or { return translate_lower_error(err) }
 	for j in 0 .. active_cnt.len {
 		mu := active_mean[j]
 		q := sc.quantize_scalar(mu, rounding, .reject)!
 		dq := sc.dequantize_scalar(q)!
-		// Exact power-of-two normalization preserves residual ordering with zero rounding error,
-		// preventing f64 underflow on tiny scales (e.g. 2^-600) and overflow on huge scales.
-		scaled_diff := math.ldexp(dq - mu, -norm_exp)
+		// Independent residual power-of-two normalization preserves exact residual ordering
+		// across tiny scales (e.g. 2^-600), huge scales, and mixed-magnitude ranges.
+		scaled_diff := math.ldexp(dq - mu, -err_exp)
 		sq := scaled_diff * scaled_diff
 		term := active_cnt[j] * sq
 		if !math.is_finite(sq) || !math.is_finite(term) {
-			return math.inf(1)
+			return CanonicalMse{}
 		}
 		mse_acc.add(term) or {
 			errors.destroy_error(err)
-			return math.inf(1)
+			return CanonicalMse{}
 		}
 	}
 	total := mse_acc.sum() or {
 		errors.destroy_error(err)
-		return math.inf(1)
+		return CanonicalMse{}
 	}
 	if !math.is_finite(total) {
-		return math.inf(1)
+		return CanonicalMse{}
 	}
-	return total
+	if total == 0.0 {
+		return CanonicalMse{
+			is_zero: true
+			valid:   true
+		}
+	}
+	m, e := math.frexp(total)
+	return CanonicalMse{
+		mantissa: m
+		exp:      2 * err_exp + e
+		is_zero:  false
+		valid:    true
+	}
 }
 
-fn fit_histogram_mse(samples []f64, min_v f64, max_v f64, absmax f64, cfg CalibrationConfig) !Scale {
+fn fit_histogram_mse(samples F64Span, min_v f64, max_v f64, absmax f64, cfg CalibrationConfig) !Scale {
 	if absmax == 0.0 || min_v == max_v {
 		return fit_range_to_scale(min_v, max_v, absmax, cfg)
 	}
@@ -266,7 +363,8 @@ fn fit_histogram_mse(samples []f64, min_v f64, max_v f64, absmax f64, cfg Calibr
 		}
 		inv_w := f64(num_bins) / absmax
 		inv_ok := math.is_finite(inv_w)
-		for x in samples {
+		for i := 0; i < samples.len; i++ {
+			x := unsafe { samples.ptr[i] }
 			ax := math.abs(x)
 			b_f := if inv_ok { ax * inv_w } else { (ax / absmax) * f64(num_bins) }
 			b := hist_clamp_bin(b_f, num_bins)
@@ -325,9 +423,8 @@ fn fit_histogram_mse(samples []f64, min_v f64, max_v f64, absmax f64, cfg Calibr
 			}
 		}
 		heapsort_f64_inplace(mut cands)
-		_, norm_exp := math.frexp(absmax)
 		mut best_scale := Scale{}
-		mut best_mse := 0.0
+		mut best_mse := CanonicalMse{}
 		mut has_best := false
 		mut prev_t := -1.0
 		for t_val in cands {
@@ -336,13 +433,13 @@ fn fit_histogram_mse(samples []f64, min_v f64, max_v f64, absmax f64, cfg Calibr
 			}
 			prev_t = t_val
 			cand := fit_range_to_scale(-t_val, t_val, t_val, cfg)!
-			cand_mse := measure_histogram_mse_sum(active_cnt, active_mean, cand,
-				cfg.scheme.rounding, norm_exp)!
-			if !math.is_finite(cand_mse) {
+			cand_mse := measure_histogram_mse_canonical(active_cnt, active_mean, cand,
+				cfg.scheme.rounding)!
+			if !cand_mse.valid {
 				continue
 			}
 			// Ascending order + <= tie-break: larger threshold (less clipping) wins ties.
-			if !has_best || cand_mse <= best_mse {
+			if !has_best || mse_canonical_le(cand_mse, best_mse) {
 				has_best = true
 				best_mse = cand_mse
 				best_scale = cand
@@ -377,7 +474,8 @@ fn fit_histogram_mse(samples []f64, min_v f64, max_v f64, absmax f64, cfg Calibr
 	half_span := hi * 0.5 - half_lo
 	inv_w := if half_mode { 0.0 } else { f64(num_bins) / span }
 	inv_ok := !half_mode && math.is_finite(inv_w)
-	for x in samples {
+	for i := 0; i < samples.len; i++ {
+		x := unsafe { samples.ptr[i] }
 		b_f := if half_mode {
 			((x * 0.5 - half_lo) / half_span) * f64(num_bins)
 		} else if inv_ok {
@@ -443,9 +541,8 @@ fn fit_histogram_mse(samples []f64, min_v f64, max_v f64, absmax f64, cfg Calibr
 		}
 	}
 	heapsort_f64_inplace(mut factors)
-	_, norm_exp := math.frexp(max_end)
 	mut best_scale := Scale{}
-	mut best_mse := 0.0
+	mut best_mse := CanonicalMse{}
 	mut has_best := false
 	mut prev_f := -1.0
 	for factor in factors {
@@ -456,12 +553,12 @@ fn fit_histogram_mse(samples []f64, min_v f64, max_v f64, absmax f64, cfg Calibr
 		c_lo := lo * factor
 		c_hi := hi * factor
 		cand := fit_range_to_scale(c_lo, c_hi, math.max(math.abs(c_lo), math.abs(c_hi)), cfg)!
-		cand_mse := measure_histogram_mse_sum(active_cnt, active_mean, cand,
-			cfg.scheme.rounding, norm_exp)!
-		if !math.is_finite(cand_mse) {
+		cand_mse := measure_histogram_mse_canonical(active_cnt, active_mean, cand,
+			cfg.scheme.rounding)!
+		if !cand_mse.valid {
 			continue
 		}
-		if !has_best || cand_mse <= best_mse {
+		if !has_best || mse_canonical_le(cand_mse, best_mse) {
 			has_best = true
 			best_mse = cand_mse
 			best_scale = cand
@@ -599,7 +696,7 @@ fn fit_histogram_kl_onesided(hist []f64, total f64, q_bins int, grid_steps int) 
 	return best_t
 }
 
-fn fit_histogram_kl(samples []f64, min_v f64, max_v f64, absmax f64, cfg CalibrationConfig) !Scale {
+fn fit_histogram_kl(samples F64Span, min_v f64, max_v f64, absmax f64, cfg CalibrationConfig) !Scale {
 	if absmax == 0.0 || min_v == max_v {
 		return fit_range_to_scale(min_v, max_v, absmax, cfg)
 	}
@@ -612,8 +709,8 @@ fn fit_histogram_kl(samples []f64, min_v f64, max_v f64, absmax f64, cfg Calibra
 	if cfg.scheme.symmetry == .symmetric {
 		inv_w := f64(num_bins) / absmax
 		inv_ok := math.is_finite(inv_w)
-		for x in samples {
-			ax := math.abs(x)
+		for i := 0; i < samples.len; i++ {
+			ax := math.abs(unsafe { samples.ptr[i] })
 			b_f := if inv_ok { ax * inv_w } else { (ax / absmax) * f64(num_bins) }
 			b := hist_clamp_bin(b_f, num_bins)
 			hist[b] += 1.0
@@ -635,7 +732,8 @@ fn fit_histogram_kl(samples []f64, min_v f64, max_v f64, absmax f64, cfg Calibra
 	if lo == 0.0 {
 		inv_w := f64(num_bins) / hi
 		inv_ok := math.is_finite(inv_w)
-		for x in samples {
+		for i := 0; i < samples.len; i++ {
+			x := unsafe { samples.ptr[i] }
 			b_f := if inv_ok { x * inv_w } else { (x / hi) * f64(num_bins) }
 			b := hist_clamp_bin(b_f, num_bins)
 			hist[b] += 1.0
@@ -652,8 +750,8 @@ fn fit_histogram_kl(samples []f64, min_v f64, max_v f64, absmax f64, cfg Calibra
 		neg_lo := -lo
 		inv_w := f64(num_bins) / neg_lo
 		inv_ok := math.is_finite(inv_w)
-		for x in samples {
-			nx := -x
+		for i := 0; i < samples.len; i++ {
+			nx := -unsafe { samples.ptr[i] }
 			b_f := if inv_ok { nx * inv_w } else { (nx / neg_lo) * f64(num_bins) }
 			b := hist_clamp_bin(b_f, num_bins)
 			hist[b] += 1.0
@@ -673,7 +771,8 @@ fn fit_histogram_kl(samples []f64, min_v f64, max_v f64, absmax f64, cfg Calibra
 	half_span := hi * 0.5 - half_lo
 	inv_w := if half_mode { 0.0 } else { f64(num_bins) / span }
 	inv_ok := !half_mode && math.is_finite(inv_w)
-	for x in samples {
+	for i := 0; i < samples.len; i++ {
+		x := unsafe { samples.ptr[i] }
 		b_f := if half_mode {
 			((x * 0.5 - half_lo) / half_span) * f64(num_bins)
 		} else if inv_ok {
@@ -753,13 +852,14 @@ fn fit_histogram_kl(samples []f64, min_v f64, max_v f64, absmax f64, cfg Calibra
 	return fit_range_to_scale(c_lo, c_hi, math.max(math.abs(c_lo), math.abs(c_hi)), cfg)
 }
 
-fn fit_scale_from_f64(samples []f64, cfg CalibrationConfig) !Scale {
+fn fit_scale_from_f64_span(samples F64Span, cfg CalibrationConfig) !Scale {
 	if samples.len == 0 {
 		return errors.new_literal(err_invalid_calibration, .invalid_input, 'empty calibration samples')
 	}
-	mut min_v := samples[0]
-	mut max_v := samples[0]
-	for x in samples {
+	mut min_v := unsafe { samples.ptr[0] }
+	mut max_v := min_v
+	for i := 0; i < samples.len; i++ {
+		x := unsafe { samples.ptr[i] }
 		if !math.is_finite(x) {
 			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite calibration sample')
 		}
@@ -779,28 +879,35 @@ fn fit_scale_from_f64(samples []f64, cfg CalibrationConfig) !Scale {
 			return fit_range_to_scale(min_v, max_v, absmax, cfg)
 		}
 		.percentile {
-			mut sorted := []f64{len: samples.len}
-			defer {
-				unsafe { sorted.free() }
+			mut sorted_buf := memory.buffer[f64](samples.len) or {
+				return translate_lower_error(err)
 			}
-			for i, x in samples {
-				sorted[i] = x
+			sorted_addr := sorted_buf.address() or {
+				sorted_buf.destroy()
+				return translate_lower_error(err)
 			}
-			heapsort_f64_inplace(mut sorted)
-			p_lo := percentile_linear(sorted, cfg.percentile_lo)
-			p_hi := percentile_linear(sorted, cfg.percentile_hi)
+			s_ptr := unsafe { &f64(voidptr(sorted_addr)) }
+			for i := 0; i < samples.len; i++ {
+				unsafe {
+					s_ptr[i] = samples.ptr[i]
+				}
+			}
+			heapsort_f64_ptr(s_ptr, samples.len)
+			p_lo := percentile_linear_ptr(s_ptr, samples.len, cfg.percentile_lo)
+			p_hi := percentile_linear_ptr(s_ptr, samples.len, cfg.percentile_hi)
+			sorted_buf.destroy()
 			p_absmax := math.max(math.abs(p_lo), math.abs(p_hi))
 			return fit_range_to_scale(p_lo, p_hi, p_absmax, cfg)
 		}
 		.mse_grid {
 			mut best_scale := Scale{}
-			mut best_mse := 0.0
+			mut best_mse := CanonicalMse{}
 			for k in 0 .. cfg.grid_steps {
 				factor := 0.5 + 0.5 * f64(k) / f64(cfg.grid_steps - 1)
 				cand := fit_range_to_scale(min_v * factor, max_v * factor, absmax * factor,
 					cfg)!
-				cand_mse := measure_mse_sum(samples, cand, cfg.scheme.rounding)!
-				if k == 0 || cand_mse <= best_mse {
+				cand_mse := measure_mse_canonical(samples, cand, cfg.scheme.rounding)!
+				if k == 0 || mse_canonical_le(cand_mse, best_mse) {
 					best_mse = cand_mse
 					best_scale = cand
 				}
@@ -819,16 +926,52 @@ fn fit_scale_from_f64(samples []f64, cfg CalibrationConfig) !Scale {
 	}
 }
 
-fn build_report_from_f64(samples []f64, sc Scale, rounding QuantRounding) !CalibrationReport {
-	mut min_v := samples[0]
-	mut max_v := samples[0]
+fn fit_scale_from_f64(samples []f64, cfg CalibrationConfig) !Scale {
+	if samples.len == 0 {
+		return errors.new_literal(err_invalid_calibration, .invalid_input, 'empty calibration samples')
+	}
+	return fit_scale_from_f64_span(F64Span{
+		ptr: unsafe { &samples[0] }
+		len: samples.len
+	}, cfg)
+}
+
+fn finalize_report_metrics(mse_sum f64, sig_sum f64, err_exp int, sig_exp int, n u64) !(f64, f64, f64) {
+	n_f := f64(n)
+	mse_scaled_mean := mse_sum / n_f
+	rmse := if mse_sum == 0.0 { 0.0 } else { math.ldexp(math.sqrt(mse_scaled_mean), err_exp) }
+	mse := if mse_sum == 0.0 { 0.0 } else { math.ldexp(mse_scaled_mean, 2 * err_exp) }
+	if !math.is_finite(mse) || !math.is_finite(rmse) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite calibration report metric')
+	}
+	sqnr_db := if mse_sum == 0.0 {
+		if sig_sum > 0.0 {
+			math.inf(1)
+		} else {
+			0.0
+		}
+	} else if sig_sum == 0.0 {
+		math.inf(-1)
+	} else {
+		ratio := math.ldexp(sig_sum / mse_sum, 2 * (sig_exp - err_exp))
+		if math.is_finite(ratio) && ratio > 0.0 {
+			10.0 * math.log10(ratio)
+		} else {
+			10.0 * (math.log10(sig_sum / mse_sum) + f64(2 * (sig_exp - err_exp)) * math.log10(2.0))
+		}
+	}
+	return mse, rmse, sqnr_db
+}
+
+fn build_report_from_f64_span(samples F64Span, sc Scale, rounding QuantRounding) !CalibrationReport {
+	mut min_v := unsafe { samples.ptr[0] }
+	mut max_v := min_v
 	mut max_abs_error := 0.0
 	mut clipped := u64(0)
-	mut mse_acc := numeric.new_accumulator(.reject) or { return translate_lower_error(err) }
-	mut sig_acc := numeric.new_accumulator(.reject) or { return translate_lower_error(err) }
 	qmin_f := f64(sc.qmin())
 	qmax_f := f64(sc.qmax())
-	for x in samples {
+	for i := 0; i < samples.len; i++ {
+		x := unsafe { samples.ptr[i] }
 		if x < min_v {
 			min_v = x
 		}
@@ -848,26 +991,35 @@ fn build_report_from_f64(samples []f64, sc Scale, rounding QuantRounding) !Calib
 		q := sc.quantize_scalar(x, rounding, .reject)!
 		dq := sc.dequantize_scalar(q)!
 		err_abs := math.abs(dq - x)
+		if !math.is_finite(err_abs) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite quantization residual')
+		}
 		if err_abs > max_abs_error {
 			max_abs_error = err_abs
 		}
-		mse_acc.add(err_abs * err_abs) or { return translate_lower_error(err) }
-		sig_acc.add(x * x) or { return translate_lower_error(err) }
+	}
+	sig_absmax := math.max(math.abs(min_v), math.abs(max_v))
+	_, sig_exp := if sig_absmax > 0.0 { math.frexp(sig_absmax) } else { 0.0, 0 }
+	_, err_exp := if max_abs_error > 0.0 { math.frexp(max_abs_error) } else { 0.0, 0 }
+	mut mse_acc := numeric.new_accumulator(.reject) or { return translate_lower_error(err) }
+	mut sig_acc := numeric.new_accumulator(.reject) or { return translate_lower_error(err) }
+	for i := 0; i < samples.len; i++ {
+		x := unsafe { samples.ptr[i] }
+		if max_abs_error > 0.0 {
+			q := sc.quantize_scalar(x, rounding, .reject)!
+			dq := sc.dequantize_scalar(q)!
+			err_s := math.ldexp(dq - x, -err_exp)
+			mse_acc.add(err_s * err_s) or { return translate_lower_error(err) }
+		}
+		if sig_absmax > 0.0 {
+			x_s := math.ldexp(x, -sig_exp)
+			sig_acc.add(x_s * x_s) or { return translate_lower_error(err) }
+		}
 	}
 	mse_sum := mse_acc.sum() or { return translate_lower_error(err) }
 	sig_sum := sig_acc.sum() or { return translate_lower_error(err) }
-	n_f := f64(samples.len)
-	mse := mse_sum / n_f
-	rmse := math.sqrt(mse)
-	sqnr_db := if mse_sum == 0.0 {
-		if sig_sum > 0.0 {
-			math.inf(1)
-		} else {
-			0.0
-		}
-	} else {
-		10.0 * math.log10(sig_sum / mse_sum)
-	}
+	mse, rmse, sqnr_db := finalize_report_metrics(mse_sum, sig_sum, err_exp, sig_exp,
+		u64(samples.len))!
 	return CalibrationReport{
 		sample_count:  u64(samples.len)
 		clipped_count: clipped
@@ -890,7 +1042,28 @@ pub fn calibrate_f64(samples []f64, cfg CalibrationConfig) !(Scale, CalibrationR
 		return errors.new_literal(err_invalid_calibration, .invalid_input, 'empty calibration samples')
 	}
 	sc := fit_scale_from_f64(samples, cfg)!
-	rep := build_report_from_f64(samples, sc, cfg.scheme.rounding)!
+	span := F64Span{
+		ptr: unsafe { &samples[0] }
+		len: samples.len
+	}
+	rep := build_report_from_f64_span(span, sc, cfg.scheme.rounding)!
+	return sc, rep
+}
+
+fn calibrate_f32_with_buf(mut f64_buf memory.Buffer[f64], samples []f32, cfg CalibrationConfig) !(Scale, CalibrationReport) {
+	f_addr := f64_buf.address() or { return translate_lower_error(err) }
+	f_ptr := unsafe { &f64(voidptr(f_addr)) }
+	for i, x in samples {
+		unsafe {
+			f_ptr[i] = f64(x)
+		}
+	}
+	span := F64Span{
+		ptr: f_ptr
+		len: samples.len
+	}
+	sc := fit_scale_from_f64_span(span, cfg)!
+	rep := build_report_from_f64_span(span, sc, cfg.scheme.rounding)!
 	return sc, rep
 }
 
@@ -903,16 +1076,11 @@ pub fn calibrate_f32(samples []f32, cfg CalibrationConfig) !(Scale, CalibrationR
 	if samples.len == 0 {
 		return errors.new_literal(err_invalid_calibration, .invalid_input, 'empty calibration samples')
 	}
-	mut f64_samples := []f64{len: samples.len}
+	mut f64_buf := memory.buffer[f64](samples.len) or { return translate_lower_error(err) }
 	defer {
-		unsafe { f64_samples.free() }
+		f64_buf.destroy()
 	}
-	for i, x in samples {
-		f64_samples[i] = f64(x)
-	}
-	sc := fit_scale_from_f64(f64_samples, cfg)!
-	rep := build_report_from_f64(f64_samples, sc, cfg.scheme.rounding)!
-	return sc, rep
+	return calibrate_f32_with_buf(mut f64_buf, samples, cfg)
 }
 
 fn c_order_advance_except_axis(shp tensor.Shape, fixed_axis int, mut coords []i64) bool {
@@ -928,6 +1096,161 @@ fn c_order_advance_except_axis(shp tensor.Shape, fixed_axis int, mut coords []i6
 		coords[i] = 0
 	}
 	return false
+}
+
+fn build_per_channel_report_f64(v tensor.TensorView[f64], shp tensor.Shape, scales_ptr &Scale, cfg CalibrationConfig, min_v f64, max_v f64, n u64) !CalibrationReport {
+	mut coords := []i64{len: shp.rank()}
+	defer {
+		unsafe { coords.free() }
+	}
+	sig_absmax := math.max(math.abs(min_v), math.abs(max_v))
+	_, sig_exp := if sig_absmax > 0.0 { math.frexp(sig_absmax) } else { 0.0, 0 }
+	mut max_abs_error := 0.0
+	mut clipped := u64(0)
+	for {
+		x := view_at_coords_f64(v, coords)!
+		sc := unsafe { scales_ptr[int(coords[cfg.scheme.axis])] }
+		qmin_f := f64(sc.qmin())
+		qmax_f := f64(sc.qmax())
+		scaled := x / sc.value()
+		if !math.is_finite(scaled) {
+			clipped++
+		} else {
+			rounded := round_f64_by_policy(scaled, cfg.scheme.rounding)
+			shifted := rounded + f64(sc.zero_point())
+			if shifted < qmin_f || shifted > qmax_f {
+				clipped++
+			}
+		}
+		q := sc.quantize_scalar(x, cfg.scheme.rounding, .reject)!
+		dq := sc.dequantize_scalar(q)!
+		err_abs := math.abs(dq - x)
+		if !math.is_finite(err_abs) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite quantization residual')
+		}
+		if err_abs > max_abs_error {
+			max_abs_error = err_abs
+		}
+		if !c_order_advance_i64(shp, mut coords) {
+			break
+		}
+	}
+	_, err_exp := if max_abs_error > 0.0 { math.frexp(max_abs_error) } else { 0.0, 0 }
+	for i in 0 .. coords.len {
+		coords[i] = 0
+	}
+	mut mse_acc := numeric.new_accumulator(.reject) or { return translate_lower_error(err) }
+	mut sig_acc := numeric.new_accumulator(.reject) or { return translate_lower_error(err) }
+	for {
+		x := view_at_coords_f64(v, coords)!
+		if max_abs_error > 0.0 {
+			sc := unsafe { scales_ptr[int(coords[cfg.scheme.axis])] }
+			q := sc.quantize_scalar(x, cfg.scheme.rounding, .reject)!
+			dq := sc.dequantize_scalar(q)!
+			err_s := math.ldexp(dq - x, -err_exp)
+			mse_acc.add(err_s * err_s) or { return translate_lower_error(err) }
+		}
+		if sig_absmax > 0.0 {
+			x_s := math.ldexp(x, -sig_exp)
+			sig_acc.add(x_s * x_s) or { return translate_lower_error(err) }
+		}
+		if !c_order_advance_i64(shp, mut coords) {
+			break
+		}
+	}
+	mse_sum := mse_acc.sum() or { return translate_lower_error(err) }
+	sig_sum := sig_acc.sum() or { return translate_lower_error(err) }
+	mse, rmse, sqnr_db := finalize_report_metrics(mse_sum, sig_sum, err_exp, sig_exp, n)!
+	return CalibrationReport{
+		sample_count:  n
+		clipped_count: clipped
+		min_val:       min_v
+		max_val:       max_v
+		max_abs_error: max_abs_error
+		mse:           mse
+		rmse:          rmse
+		sqnr_db:       sqnr_db
+	}
+}
+
+fn calibrate_tensor_per_tensor_with_buf(mut flat_buf memory.Buffer[f64], v tensor.TensorView[f64], shp tensor.Shape, n_len int, cfg CalibrationConfig) !(QuantParams, CalibrationReport) {
+	f_addr := flat_buf.address() or { return translate_lower_error(err) }
+	f_ptr := unsafe { &f64(voidptr(f_addr)) }
+	mut coords := []i64{len: shp.rank()}
+	defer {
+		unsafe { coords.free() }
+	}
+	mut idx := 0
+	for {
+		val := view_at_coords_f64(v, coords)!
+		unsafe {
+			f_ptr[idx] = val
+		}
+		idx++
+		if !c_order_advance_i64(shp, mut coords) {
+			break
+		}
+	}
+	span := F64Span{
+		ptr: f_ptr
+		len: n_len
+	}
+	sc := fit_scale_from_f64_span(span, cfg)!
+	rep := build_report_from_f64_span(span, sc, cfg.scheme.rounding)!
+	params := per_tensor_params(sc)!
+	return params, rep
+}
+
+fn calibrate_tensor_per_channel_with_bufs(mut scales_buf memory.Buffer[Scale], mut ch_buf memory.Buffer[f64], v tensor.TensorView[f64], shp tensor.Shape, ch_count int, ch_len int, n u64, cfg CalibrationConfig) !CalibrationReport {
+	scales_addr := scales_buf.address() or { return translate_lower_error(err) }
+	scales_ptr := unsafe { &Scale(voidptr(scales_addr)) }
+	c_addr := ch_buf.address() or { return translate_lower_error(err) }
+	ch_ptr := unsafe { &f64(voidptr(c_addr)) }
+	mut coords := []i64{len: shp.rank()}
+	defer {
+		unsafe { coords.free() }
+	}
+	mut min_v := 0.0
+	mut max_v := 0.0
+	mut has_minmax := false
+	ch_span := F64Span{
+		ptr: ch_ptr
+		len: ch_len
+	}
+	for ch in 0 .. ch_count {
+		for i in 0 .. coords.len {
+			coords[i] = 0
+		}
+		coords[cfg.scheme.axis] = i64(ch)
+		mut ci := 0
+		for {
+			val := view_at_coords_f64(v, coords)!
+			unsafe {
+				ch_ptr[ci] = val
+			}
+			if !has_minmax {
+				min_v = val
+				max_v = val
+				has_minmax = true
+			} else {
+				if val < min_v {
+					min_v = val
+				}
+				if val > max_v {
+					max_v = val
+				}
+			}
+			ci++
+			if !c_order_advance_except_axis(shp, cfg.scheme.axis, mut coords) {
+				break
+			}
+		}
+		sc := fit_scale_from_f64_span(ch_span, cfg)!
+		unsafe {
+			scales_ptr[ch] = sc
+		}
+	}
+	return build_per_channel_report_f64(v, shp, scales_ptr, cfg, min_v, max_v, n)
 }
 
 // calibrate_tensor_f64 fits per-tensor or per-channel QuantParams and measured error over a CPU TensorView[f64].
@@ -946,26 +1269,11 @@ pub fn calibrate_tensor_f64(v tensor.TensorView[f64], cfg CalibrationConfig) !(Q
 	n := shp.numel()
 	if cfg.scheme.granularity == .per_tensor {
 		n_u := check_scratch_cap(n, u64(sizeof(f64)))!
-		mut flat := []f64{len: int(n_u)}
+		mut flat_buf := memory.buffer[f64](int(n_u)) or { return translate_lower_error(err) }
 		defer {
-			unsafe { flat.free() }
+			flat_buf.destroy()
 		}
-		mut coords := []i64{len: shp.rank()}
-		defer {
-			unsafe { coords.free() }
-		}
-		mut idx := 0
-		for {
-			flat[idx] = view_at_coords_f64(v, coords)!
-			idx++
-			if !c_order_advance_i64(shp, mut coords) {
-				break
-			}
-		}
-		sc := fit_scale_from_f64(flat, cfg)!
-		rep := build_report_from_f64(flat, sc, cfg.scheme.rounding)!
-		params := per_tensor_params(sc)!
-		return params, rep
+		return calibrate_tensor_per_tensor_with_buf(mut flat_buf, v, shp, int(n_u), cfg)
 	}
 	// per_channel: O(N) total traversal by fixing coords[axis] = ch and advancing only other axes.
 	if shp.rank() <= 0 || cfg.scheme.axis < 0 || cfg.scheme.axis >= shp.rank() {
@@ -976,100 +1284,26 @@ pub fn calibrate_tensor_f64(v tensor.TensorView[f64], cfg CalibrationConfig) !(Q
 	ch_len_u := check_scratch_cap(n / u64(ch_dim), u64(sizeof(f64)))!
 	ch_count := int(ch_count_u)
 	ch_len := int(ch_len_u)
-	mut scales := []Scale{len: ch_count}
+	mut scales_buf := memory.buffer[Scale](ch_count) or { return translate_lower_error(err) }
+	mut scales_ok := false
 	defer {
-		unsafe { scales.free() }
+		if !scales_ok {
+			scales_buf.destroy()
+		}
 	}
-	mut ch_samples := []f64{len: ch_len}
+	mut ch_buf := memory.buffer[f64](ch_len) or { return translate_lower_error(err) }
 	defer {
-		unsafe { ch_samples.free() }
+		ch_buf.destroy()
 	}
-	mut coords := []i64{len: shp.rank()}
-	defer {
-		unsafe { coords.free() }
-	}
-	for ch in 0 .. ch_count {
-		for i in 0 .. coords.len {
-			coords[i] = 0
-		}
-		coords[cfg.scheme.axis] = i64(ch)
-		mut ci := 0
-		for {
-			ch_samples[ci] = view_at_coords_f64(v, coords)!
-			ci++
-			if !c_order_advance_except_axis(shp, cfg.scheme.axis, mut coords) {
-				break
-			}
-		}
-		scales[ch] = fit_scale_from_f64(ch_samples, cfg)!
-	}
-	// Measure overall report across all elements using fitted per-channel scales before constructing QuantParams
-	for i in 0 .. coords.len {
-		coords[i] = 0
-	}
-	first_val := view_at_coords_f64(v, coords)!
-	mut min_v := first_val
-	mut max_v := first_val
-	mut max_abs_error := 0.0
-	mut clipped := u64(0)
-	mut mse_acc := numeric.new_accumulator(.reject) or { return translate_lower_error(err) }
-	mut sig_acc := numeric.new_accumulator(.reject) or { return translate_lower_error(err) }
-	for {
-		x := view_at_coords_f64(v, coords)!
-		if x < min_v {
-			min_v = x
-		}
-		if x > max_v {
-			max_v = x
-		}
-		sc := scales[int(coords[cfg.scheme.axis])]
-		qmin_f := f64(sc.qmin())
-		qmax_f := f64(sc.qmax())
-		scaled := x / sc.value()
-		if !math.is_finite(scaled) {
-			clipped++
-		} else {
-			rounded := round_f64_by_policy(scaled, cfg.scheme.rounding)
-			shifted := rounded + f64(sc.zero_point())
-			if shifted < qmin_f || shifted > qmax_f {
-				clipped++
-			}
-		}
-		q := sc.quantize_scalar(x, cfg.scheme.rounding, .reject)!
-		dq := sc.dequantize_scalar(q)!
-		err_abs := math.abs(dq - x)
-		if err_abs > max_abs_error {
-			max_abs_error = err_abs
-		}
-		mse_acc.add(err_abs * err_abs) or { return translate_lower_error(err) }
-		sig_acc.add(x * x) or { return translate_lower_error(err) }
-		if !c_order_advance_i64(shp, mut coords) {
-			break
-		}
-	}
-	mse_sum := mse_acc.sum() or { return translate_lower_error(err) }
-	sig_sum := sig_acc.sum() or { return translate_lower_error(err) }
-	n_f := f64(n)
-	mse := mse_sum / n_f
-	rmse := math.sqrt(mse)
-	sqnr_db := if mse_sum == 0.0 {
-		if sig_sum > 0.0 {
-			math.inf(1)
-		} else {
-			0.0
-		}
-	} else {
-		10.0 * math.log10(sig_sum / mse_sum)
-	}
-	params := per_channel_params(cfg.scheme.axis, scales)!
-	return params, CalibrationReport{
-		sample_count:  n
-		clipped_count: clipped
-		min_val:       min_v
-		max_val:       max_v
-		max_abs_error: max_abs_error
-		mse:           mse
-		rmse:          rmse
-		sqnr_db:       sqnr_db
-	}
+	rep := calibrate_tensor_per_channel_with_bufs(mut scales_buf, mut ch_buf, v, shp, ch_count,
+		ch_len, n, cfg)!
+	scales_ok = true
+	return QuantParams{
+		scales: scales_buf
+		gran:   .per_channel
+		ax:     cfg.scheme.axis
+		dt:     cfg.scheme.dtype
+		sym:    cfg.scheme.symmetry
+		valid:  true
+	}, rep
 }

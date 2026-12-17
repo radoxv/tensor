@@ -46,8 +46,8 @@ lsan: vmod-shim
 		slug="$${slug//\//_}"; \
 		out=".build/lsan/$$slug"; \
 		echo "[lsan] $$f"; \
-		VMODULES='$(VMODULES_PATH)' '$(V)' -nocache -skip-running -gc none -cc gcc -cflags '-O0 -fsanitize=address,leak,undefined' -o "$$out" "$$f"; \
-		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23 \
+		VMODULES='$(VMODULES_PATH)' '$(V)' -nocache -skip-running -gc none -cc gcc -cflags '-O0 -fno-wrapv -fsanitize=address,leak,undefined' -o "$$out" "$$f"; \
+		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:allocator_may_return_null=1 LSAN_OPTIONS=exitcode=23 \
 		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$out"; \
 	done
 	@shopt -s nullglob; examples=(examples/*/main.v); \
@@ -56,8 +56,8 @@ lsan: vmod-shim
 		dir="$${f%/main.v}"; \
 		out=".build/lsan/$${dir//\//_}"; \
 		echo "[lsan] $$f"; \
-		VMODULES='$(VMODULES_PATH)' '$(V)' -nocache -gc none -cc gcc -cflags '-O0 -fsanitize=address,leak,undefined' -o "$$out" "$$dir"; \
-		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23 \
+		VMODULES='$(VMODULES_PATH)' '$(V)' -nocache -gc none -cc gcc -cflags '-O0 -fno-wrapv -fsanitize=address,leak,undefined' -o "$$out" "$$dir"; \
+		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:allocator_may_return_null=1 LSAN_OPTIONS=exitcode=23 \
 		UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$out" >/dev/null; \
 	done
 
