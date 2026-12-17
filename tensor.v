@@ -9,7 +9,7 @@ import base.resources
 import memory
 
 // version is the current library release version matching v.mod.
-pub const version = '0.2.0'
+pub const version = '0.2.1'
 
 // max_rank is the maximum tensor rank stored inline in Shape and TensorLayout.
 pub const max_rank = 16

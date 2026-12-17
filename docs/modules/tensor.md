@@ -38,7 +38,7 @@ the intercepted lower-layer error is released via `errors.destroy_error(err)`:
 
 ## Core Types and Policies
 
-- `pub const version = '0.2.0'`
+- `pub const version = '0.2.1'`
 - `pub const max_rank = 16`
 - `pub enum DType { unset, f64, f32, i64, i32, i16, i8, u64, u32, u16, u8, boolean }`
   - `dtype_of[T]() !DType`, `(d DType) byte_size() !u64`, `is_valid()`, `is_float()`, `is_signed_int()`, `is_unsigned_int()`, `is_integer()`
