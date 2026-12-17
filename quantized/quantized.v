@@ -480,7 +480,7 @@ pub fn (s Scale) quantize_scalar(x f64, rounding QuantRounding, nan_policy kerne
 	return s.qmin()
 }
 
-// dequantize_scalar maps a quantized integer q in [qmin, qmax] back to f64: (q - zero_point) * scale.
+// dequantize_scalar maps a quantized integer q in [qmin, qmax] back to a finite f64: (q - zero_point) * scale.
 pub fn (s Scale) dequantize_scalar(q i32) !f64 {
 	if !s.valid {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized scale')
@@ -488,7 +488,11 @@ pub fn (s Scale) dequantize_scalar(q i32) !f64 {
 	if q < s.qmin() || q > s.qmax() {
 		return errors.new_literal(err_out_of_bounds, .invalid_input, 'quantized value out of bounds')
 	}
-	return (f64(q) - f64(s.zero_point)) * s.val
+	val := (f64(q) - f64(s.zero_point)) * s.val
+	if !math.is_finite(val) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite dequantized value')
+	}
+	return val
 }
 
 // QuantParams owns per-tensor (1) or per-channel (C) validated Scale entries in memory.Buffer[Scale].
@@ -666,40 +670,68 @@ fn validate_scheme_params_shape(shape tensor.Shape, params &QuantParams, scheme 
 			return errors.new_literal(err_invalid_shape, .invalid_input, 'per_channel dimension mismatch')
 		}
 	}
-	if shape.numel() > u64(max_int) {
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'quantized tensor element count exceeds max_int')
+	_ = check_scratch_cap(shape.numel(), u64(sizeof(u8)))!
+}
+
+fn fill_quantized_buf_f64(mut buf memory.Buffer[u8], v tensor.TensorView[f64], shp tensor.Shape, params &QuantParams, scheme QuantScheme) ! {
+	mut coords := []i64{len: shp.rank()}
+	defer {
+		unsafe { coords.free() }
+	}
+	per_tensor_scale := if scheme.granularity == .per_tensor {
+		params.scale_at(0)!
+	} else {
+		Scale{}
+	}
+	mut b_mv := buf.as_mut_view() or { return translate_lower_error(err) }
+	b_ptr := unsafe { &u8(b_mv.raw_mut_ptr()) }
+	mut flat := 0
+	for {
+		val := view_at_coords_f64(v, coords)!
+		sc := if scheme.granularity == .per_tensor {
+			per_tensor_scale
+		} else {
+			params.scale_at(int(coords[scheme.axis]))!
+		}
+		q := sc.quantize_scalar(val, scheme.rounding, scheme.nan_policy)!
+		unsafe {
+			b_ptr[flat] = if scheme.dtype == .i8 { u8(i8(q)) } else { u8(q) }
+		}
+		flat++
+		if !c_order_advance_i64(shp, mut coords) {
+			break
+		}
 	}
 }
 
-fn quantized_tensor_from_u8_slice(tmp []u8, shp tensor.Shape, params &QuantParams, scheme QuantScheme) !QuantizedTensor {
-	if tmp.len == 0 {
-		cloned_params := params.clone()!
-		return QuantizedTensor{
-			has_buf: false
-			shp:     shp
-			prm:     cloned_params
-			sch:     scheme
-			valid:   true
+fn fill_quantized_buf_f32(mut buf memory.Buffer[u8], v tensor.TensorView[f32], shp tensor.Shape, params &QuantParams, scheme QuantScheme) ! {
+	mut coords := []i64{len: shp.rank()}
+	defer {
+		unsafe { coords.free() }
+	}
+	per_tensor_scale := if scheme.granularity == .per_tensor {
+		params.scale_at(0)!
+	} else {
+		Scale{}
+	}
+	mut b_mv := buf.as_mut_view() or { return translate_lower_error(err) }
+	b_ptr := unsafe { &u8(b_mv.raw_mut_ptr()) }
+	mut flat := 0
+	for {
+		val := f64(view_at_coords_f32(v, coords)!)
+		sc := if scheme.granularity == .per_tensor {
+			per_tensor_scale
+		} else {
+			params.scale_at(int(coords[scheme.axis]))!
 		}
-	}
-	mut buf := memory.buffer[u8](tmp.len) or { return translate_lower_error(err) }
-	for i, b in tmp {
-		buf.set(i, b) or {
-			buf.destroy()
-			return translate_lower_error(err)
+		q := sc.quantize_scalar(val, scheme.rounding, scheme.nan_policy)!
+		unsafe {
+			b_ptr[flat] = if scheme.dtype == .i8 { u8(i8(q)) } else { u8(q) }
 		}
-	}
-	cloned_params := params.clone() or {
-		buf.destroy()
-		return err
-	}
-	return QuantizedTensor{
-		buf:     buf
-		has_buf: true
-		shp:     shp
-		prm:     cloned_params
-		sch:     scheme
-		valid:   true
+		flat++
+		if !c_order_advance_i64(shp, mut coords) {
+			break
+		}
 	}
 }
 
@@ -716,61 +748,33 @@ pub fn quantize_f64(v tensor.TensorView[f64], params &QuantParams, scheme QuantS
 	validate_scheme_params_shape(shp, params, scheme)!
 	n := shp.numel()
 	if n == 0 {
-		return quantized_tensor_from_u8_slice([]u8{}, shp, params, scheme)
-	}
-	mut tmp := []u8{len: int(n)}
-	mut coords := []i64{len: shp.rank()}
-	per_tensor_scale := if scheme.granularity == .per_tensor {
-		params.scale_at(0) or {
-			unsafe {
-				coords.free()
-				tmp.free()
-			}
-			return err
-		}
-	} else {
-		Scale{}
-	}
-	mut flat := 0
-	for {
-		val := view_at_coords_f64(v, coords) or {
-			unsafe {
-				coords.free()
-				tmp.free()
-			}
-			return err
-		}
-		sc := if scheme.granularity == .per_tensor {
-			per_tensor_scale
-		} else {
-			params.scale_at(int(coords[scheme.axis])) or {
-				unsafe {
-					coords.free()
-					tmp.free()
-				}
-				return err
-			}
-		}
-		q := sc.quantize_scalar(val, scheme.rounding, scheme.nan_policy) or {
-			unsafe {
-				coords.free()
-				tmp.free()
-			}
-			return err
-		}
-		tmp[flat] = if scheme.dtype == .i8 { u8(i8(q)) } else { u8(q) }
-		flat++
-		if !c_order_advance_i64(shp, mut coords) {
-			break
+		cloned_params := params.clone()!
+		return QuantizedTensor{
+			has_buf: false
+			shp:     shp
+			prm:     cloned_params
+			sch:     scheme
+			valid:   true
 		}
 	}
-	unsafe { coords.free() }
-	res := quantized_tensor_from_u8_slice(tmp, shp, params, scheme) or {
-		unsafe { tmp.free() }
-		return err
+	mut buf := memory.buffer[u8](int(n)) or { return translate_lower_error(err) }
+	mut ok := false
+	defer {
+		if !ok {
+			buf.destroy()
+		}
 	}
-	unsafe { tmp.free() }
-	return res
+	fill_quantized_buf_f64(mut buf, v, shp, params, scheme)!
+	cloned_params := params.clone()!
+	ok = true
+	return QuantizedTensor{
+		buf:     buf
+		has_buf: true
+		shp:     shp
+		prm:     cloned_params
+		sch:     scheme
+		valid:   true
+	}
 }
 
 // quantize_f32 quantizes a CPU TensorView[f32] using explicit params and scheme into an owned QuantizedTensor.
@@ -785,61 +789,33 @@ pub fn quantize_f32(v tensor.TensorView[f32], params &QuantParams, scheme QuantS
 	validate_scheme_params_shape(shp, params, scheme)!
 	n := shp.numel()
 	if n == 0 {
-		return quantized_tensor_from_u8_slice([]u8{}, shp, params, scheme)
-	}
-	mut tmp := []u8{len: int(n)}
-	mut coords := []i64{len: shp.rank()}
-	per_tensor_scale := if scheme.granularity == .per_tensor {
-		params.scale_at(0) or {
-			unsafe {
-				coords.free()
-				tmp.free()
-			}
-			return err
-		}
-	} else {
-		Scale{}
-	}
-	mut flat := 0
-	for {
-		val := f64(view_at_coords_f32(v, coords) or {
-			unsafe {
-				coords.free()
-				tmp.free()
-			}
-			return err
-		})
-		sc := if scheme.granularity == .per_tensor {
-			per_tensor_scale
-		} else {
-			params.scale_at(int(coords[scheme.axis])) or {
-				unsafe {
-					coords.free()
-					tmp.free()
-				}
-				return err
-			}
-		}
-		q := sc.quantize_scalar(val, scheme.rounding, scheme.nan_policy) or {
-			unsafe {
-				coords.free()
-				tmp.free()
-			}
-			return err
-		}
-		tmp[flat] = if scheme.dtype == .i8 { u8(i8(q)) } else { u8(q) }
-		flat++
-		if !c_order_advance_i64(shp, mut coords) {
-			break
+		cloned_params := params.clone()!
+		return QuantizedTensor{
+			has_buf: false
+			shp:     shp
+			prm:     cloned_params
+			sch:     scheme
+			valid:   true
 		}
 	}
-	unsafe { coords.free() }
-	res := quantized_tensor_from_u8_slice(tmp, shp, params, scheme) or {
-		unsafe { tmp.free() }
-		return err
+	mut buf := memory.buffer[u8](int(n)) or { return translate_lower_error(err) }
+	mut ok := false
+	defer {
+		if !ok {
+			buf.destroy()
+		}
 	}
-	unsafe { tmp.free() }
-	return res
+	fill_quantized_buf_f32(mut buf, v, shp, params, scheme)!
+	cloned_params := params.clone()!
+	ok = true
+	return QuantizedTensor{
+		buf:     buf
+		has_buf: true
+		shp:     shp
+		prm:     cloned_params
+		sch:     scheme
+		valid:   true
+	}
 }
 
 // from_raw_i8 wraps a copied []i8 payload with validated shape, params, and i8 scheme.
@@ -1017,14 +993,17 @@ fn (q &QuantizedTensor) flat_index_of(indices []int) !int {
 	if indices.len != q.shp.rank() {
 		return errors.new_literal(err_invalid_shape, .invalid_input, 'index rank mismatch')
 	}
-	mut flat := i64(0)
 	for i in 0 .. q.shp.rank() {
 		dim := q.shp.dim(i) or { return translate_lower_error(err) }
 		idx := i64(indices[i])
 		if idx < 0 || idx >= dim {
 			return errors.new_literal(err_out_of_bounds, .invalid_input, 'index out of bounds')
 		}
-		flat = flat * dim + idx
+	}
+	mut flat := i64(0)
+	for i in 0 .. q.shp.rank() {
+		dim := q.shp.dim(i) or { return translate_lower_error(err) }
+		flat = flat * dim + i64(indices[i])
 	}
 	return int(flat)
 }
@@ -1113,10 +1092,7 @@ pub fn (q &QuantizedTensor) dequantize_into_f64(mut dst tensor.TensorMutView[f64
 		}
 		b := q.buf.at(flat) or { return translate_lower_error(err) }
 		q_i32 := if q.sch.dtype == .i8 { i32(i8(b)) } else { i32(b) }
-		val := sc.dequantize_scalar(q_i32)!
-		if !math.is_finite(val) {
-			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite dequantized f64 value')
-		}
+		_ = sc.dequantize_scalar(q_i32)!
 		flat++
 		if !c_order_advance_i64(q.shp, mut coords) {
 			break
@@ -1178,7 +1154,7 @@ pub fn (q &QuantizedTensor) dequantize_into_f32(mut dst tensor.TensorMutView[f32
 		q_i32 := if q.sch.dtype == .i8 { i32(i8(b)) } else { i32(b) }
 		val64 := sc.dequantize_scalar(q_i32)!
 		val32 := f32(val64)
-		if !math.is_finite(val64) || !math.is_finite(f64(val32)) {
+		if !math.is_finite(f64(val32)) {
 			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite dequantized f32 value')
 		}
 		flat++

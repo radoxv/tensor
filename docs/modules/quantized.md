@@ -55,7 +55,7 @@ into this range and released via `errors.destroy_error(err)`:
     2. Normalize via IEEE-754 division `scaled := x / s.val` (single rounding; never `x * s.inv`).
     3. Apply `rounding` (`nearest_even` tie-to-even, `nearest_away` half-away-from-zero, `trunc` toward zero) **before** adding `zero_point`.
     4. Clamp `rounded + f64(zero_point)` to `[f64(qmin), f64(qmax)]` **in `f64`** before casting to `i32` (0 float-to-int UB).
-  - Exact dequantization (`dequantize_scalar`): `(f64(q) - f64(zero_point)) * s.val` (rejects `q` outside `[qmin, qmax]` with `err_out_of_bounds`).
+  - Exact dequantization (`dequantize_scalar`): `(f64(q) - f64(zero_point)) * s.val` (rejects `q` outside `[qmin, qmax]` with `err_out_of_bounds` and non-finite `f64` overflow with `err_nan_or_inf`).
 - `QuantParams` (single owner of `memory.Buffer[Scale]`; idempotent `destroy()`):
   - `per_tensor_params(s Scale) !QuantParams`, `per_channel_params(axis int, scales []Scale) !QuantParams`
   - Methods: `destroy()`, `clone()`, `is_valid()`, `granularity()`, `axis()`, `channel_count()`, `scale_at(ch int) !Scale`, `dtype()`, `symmetry()`.
@@ -79,7 +79,7 @@ into this range and released via `errors.destroy_error(err)`:
   - Affine `.minmax` / `.percentile` / histogram methods preserve `0.0` in the fitted range (`lo = min(lo, 0.0)`, `hi = max(hi, 0.0)`) so constant non-zero batches (e.g. `[5, 5, 5]`) get scale `5 / 255` (`max_abs_error == 0.0` under `.nearest_even`/`.nearest_away`; under `.trunc`, IEEE division rounding of `c / (c / qmax)` may yield `qmax` or `qmax - 1`) while all-zero batches (`[0, 0]`) use explicit `min_scale` (`err_invalid_scale` if `min_scale <= 0.0`).
 - `CalibrationReport`: `{ sample_count, clipped_count, min_val, max_val, max_abs_error, mse, rmse, sqnr_db }`.
   - Always measures actual round-trip quantization error over the samples via `kernels.numeric.Accumulator`.
-  - `sqnr_db`: `+Inf` if `mse == 0.0 && signal_energy > 0.0`, `0.0` if `mse == 0.0 && signal_energy == 0.0`, else `10 * log10(signal_energy / mse_sum)`.
+  - `sqnr_db`: `+Inf` if residual energy is `0.0` and signal energy `> 0.0`, `0.0` if both are `0.0`, else `10 * log10(signal_energy / residual_energy)` (preserving finite SQNR even when reported `mse` underflows to `0.0`).
 - Functions: `calibrate_f64`, `calibrate_f32`, `calibrate_tensor_f64` (per-channel requires `rank > 0`, valid `axis`, non-empty tensor; computes report before constructing owned `QuantParams` for 0-leak `-gc none` execution).
 
 ## Versioned Blockwise `PackedWeights` (`quantized/pack.v`)

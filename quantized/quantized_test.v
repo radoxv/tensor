@@ -2,6 +2,7 @@ module quantized
 
 import base.errors
 import kernels.bits
+import kernels.numeric
 import math
 import tensor
 
@@ -1353,4 +1354,347 @@ fn test_histogram_calibration_validation_tiebreak_and_edge_cases() {
 	} else {
 		assert_err_code(err, err_nan_or_inf)
 	}
+}
+
+fn test_dequantize_scalar_and_at_reject_overflow_and_empty_flat_index_bounds() {
+	// 1. Scale.dequantize_scalar and QuantizedTensor.dequantize_at must fail closed with err_nan_or_inf
+	// when (q - zero_point) * scale overflows f64 to +/-Inf (matching dequantize_into_f64 / dequantize_f64).
+	sc_huge := new_scale(1e308, 0, .i8, .symmetric)!
+	assert sc_huge.dequantize_scalar(0)! == 0.0
+	assert sc_huge.dequantize_scalar(1)! == 1e308
+	assert sc_huge.dequantize_scalar(-1)! == -1e308
+	if _ := sc_huge.dequantize_scalar(2) {
+		assert false
+	} else {
+		assert_err_code(err, err_nan_or_inf)
+	}
+	if _ := sc_huge.dequantize_scalar(-127) {
+		assert false
+	} else {
+		assert_err_code(err, err_nan_or_inf)
+	}
+
+	mut p_huge := per_tensor_params(sc_huge)!
+	defer {
+		p_huge.destroy()
+	}
+	sch_sym := symmetric_i8_scheme(.nearest_even, .reject)!
+	raw_ov := [i8(1), i8(127)]
+	defer {
+		unsafe { raw_ov.free() }
+	}
+	mut qt_ov := from_raw_i8(raw_ov, tensor.shape_1d(2)!, &p_huge, sch_sym)!
+	defer {
+		qt_ov.destroy()
+	}
+	idx0 := [0]
+	idx1 := [1]
+	defer {
+		unsafe {
+			idx0.free()
+			idx1.free()
+		}
+	}
+	assert qt_ov.dequantize_at(idx0)! == 1e308
+	if _ := qt_ov.dequantize_at(idx1) {
+		assert false
+	} else {
+		assert_err_code(err, err_nan_or_inf)
+	}
+
+	// 2. Empty QuantizedTensor with huge preceding dims must reject out-of-bounds indices cleanly
+	// without signed i64 multiplication overflow (enforced by make lsan with -fno-wrapv -fsanitize=undefined).
+	s_emp := tensor.shape_4d(1_000_000_000, 1_000_000_000, 1_000_000_000, 0)!
+	sc_one := new_scale(1.0, 0, .i8, .symmetric)!
+	mut p_one := per_tensor_params(sc_one)!
+	defer {
+		p_one.destroy()
+	}
+	empty_i8 := []i8{}
+	mut qt_emp := from_raw_i8(empty_i8, s_emp, &p_one, sch_sym)!
+	defer {
+		qt_emp.destroy()
+	}
+	huge_idx := [999_999_999, 999_999_999, 999_999_999, 0]
+	defer {
+		unsafe { huge_idx.free() }
+	}
+	if _ := qt_emp.dequantize_at(huge_idx) {
+		assert false
+	} else {
+		assert_err_code(err, err_out_of_bounds)
+	}
+
+	// 3. quantize_f64 and quantize_f32 must enforce check_scratch_cap before allocating and use fallible
+	// memory.buffer[u8] directly: [max_int] fails with err_limit_exceeded and [max_int - 64] fails cleanly
+	// with err_allocation_failed (no infallible []u8 panic).
+	mut t1_64 := tensor.full[f64](tensor.shape_1d(1)!, 1.0, .row_major)!
+	mut t1_32 := tensor.full[f32](tensor.shape_1d(1)!, f32(1.0), .row_major)!
+	defer {
+		t1_64.destroy()
+		t1_32.destroy()
+	}
+	huge_bcast := tensor.shape_1d(i64(max_int))!
+	bv64 := t1_64.as_view()!.broadcast_to(huge_bcast)!
+	bv32 := t1_32.as_view()!.broadcast_to(huge_bcast)!
+	if _ := quantize_f64(bv64, &p_one, sch_sym) {
+		assert false
+	} else {
+		assert_err_code(err, err_limit_exceeded)
+	}
+	if _ := quantize_f32(bv32, &p_one, sch_sym) {
+		assert false
+	} else {
+		assert_err_code(err, err_limit_exceeded)
+	}
+	oom_bcast := tensor.shape_1d(i64(max_int) - i64(64))!
+	oom64 := t1_64.as_view()!.broadcast_to(oom_bcast)!
+	oom32 := t1_32.as_view()!.broadcast_to(oom_bcast)!
+	if _ := quantize_f64(oom64, &p_one, sch_sym) {
+		assert false
+	} else {
+		assert_err_code(err, err_allocation_failed)
+	}
+	if _ := quantize_f32(oom32, &p_one, sch_sym) {
+		assert false
+	} else {
+		assert_err_code(err, err_allocation_failed)
+	}
+
+	// 4. Sibling calibration and pack entrypoints must also use fallible memory.buffer scratch
+	// (broadcasting a single value to [2^59] passes check_scratch_cap and returns err_allocation_failed).
+	oom_f64_shp := tensor.shape_1d(i64(u64(1) << 59))!
+	oom_f64_v := t1_64.as_view()!.broadcast_to(oom_f64_shp)!
+	oom_f32_v := t1_32.as_view()!.broadcast_to(oom_f64_shp)!
+	if _, _ := calibrate_tensor_f64(oom_f64_v, CalibrationConfig{
+		method:    .absmax
+		scheme:    sch_sym
+		min_scale: 0.001
+	})
+	{
+		assert false
+	} else {
+		assert_err_code(err, err_allocation_failed)
+	}
+	oom_pc_shp := tensor.shape_2d(2, i64(u64(1) << 59))!
+	oom_pc_v := t1_64.as_view()!.broadcast_to(oom_pc_shp)!
+	pc_sch0 := per_channel_symmetric_i8_scheme(0, .nearest_even, .reject)!
+	if _, _ := calibrate_tensor_f64(oom_pc_v, CalibrationConfig{
+		method:    .absmax
+		scheme:    pc_sch0
+		min_scale: 0.001
+	})
+	{
+		assert false
+	} else {
+		assert_err_code(err, err_allocation_failed)
+	}
+	pc_cfg_oom := PackConfig{
+		format:     .q8_0_v1
+		block_size: 4
+		rounding:   .nearest_even
+		nan_policy: .reject
+		min_scale:  0.001
+	}
+	if _ := pack_f64(oom_f64_v, pc_cfg_oom) {
+		assert false
+	} else {
+		assert_err_code(err, err_allocation_failed)
+	}
+	if _ := pack_f32(oom_f32_v, pc_cfg_oom) {
+		assert false
+	} else {
+		assert_err_code(err, err_allocation_failed)
+	}
+}
+
+fn test_dot_quantized_commutative_max_f64_boundary_and_mse_grid_tiny_scale() {
+	// 1. dot_quantized must be strictly commutative and avoid spurious double-rounding overflow at max_f64:
+	// exact 3 * 1.334 * 4.491986843733922e307 == max_f64 in both operand orders.
+	sa := new_scale(1.334, 0, .i8, .symmetric)!
+	sb := new_scale(4.491986843733922e307, 0, .i8, .symmetric)!
+	mut pa := per_tensor_params(sa)!
+	mut pb := per_tensor_params(sb)!
+	defer {
+		pa.destroy()
+		pb.destroy()
+	}
+	sch := symmetric_i8_scheme(.nearest_even, .reject)!
+	ra := [i8(3)]
+	rb := [i8(1)]
+	defer {
+		unsafe {
+			ra.free()
+			rb.free()
+		}
+	}
+	mut qa := from_raw_i8(ra, tensor.shape_1d(1)!, &pa, sch)!
+	mut qb := from_raw_i8(rb, tensor.shape_1d(1)!, &pb, sch)!
+	defer {
+		qa.destroy()
+		qb.destroy()
+	}
+	r_ab := dot_quantized(&qa, &qb, .checked_i64)!
+	r_ba := dot_quantized(&qb, &qa, .checked_i64)!
+	assert r_ab.raw_accum == 3 && r_ba.raw_accum == 3
+	assert math.f64_bits(r_ab.value) == math.f64_bits(r_ba.value)
+	assert math.is_finite(r_ab.value) && r_ab.value == math.max_f64
+
+	// 2. .mse_grid and CalibrationReport must preserve scale equivariance and non-zero RMSE/SQNR
+	// at tiny magnitudes (2^-600) where unnormalized squared residuals underflow to 0.0.
+	p600 := math.ldexp(1.0, -600)
+	tiny_s := [0.5 * p600, 1.0 * p600]
+	unit_s := [0.5, 1.0]
+	defer {
+		unsafe {
+			tiny_s.free()
+			unit_s.free()
+		}
+	}
+	sc_unit, rep_unit := calibrate_f64(unit_s, CalibrationConfig{
+		method:     .mse_grid
+		scheme:     sch
+		min_scale:  1e-20
+		grid_steps: 257
+	})!
+	sc_tiny, rep_tiny := calibrate_f64(tiny_s, CalibrationConfig{
+		method:     .mse_grid
+		scheme:     sch
+		min_scale:  1e-200
+		grid_steps: 257
+	})!
+	assert math.abs(sc_tiny.value() / sc_unit.value() - p600) <= 1e-12 * p600
+	assert rep_tiny.rmse > 0.0
+	assert math.abs(rep_tiny.rmse / rep_unit.rmse - p600) <= 1e-12 * p600
+	assert math.abs(rep_tiny.sqnr_db - rep_unit.sqnr_db) < 1e-9
+
+	// Per-channel calibrate_tensor_f64 report must also preserve non-zero RMSE/SQNR at 2^-600.
+	pc_tiny := [0.5 * p600, 1.0 * p600, 0.5 * p600, 1.0 * p600]
+	defer {
+		unsafe { pc_tiny.free() }
+	}
+	mut t_pc_tiny := tensor.from_slice[f64](pc_tiny, tensor.shape_2d(2, 2)!, .row_major)!
+	defer {
+		t_pc_tiny.destroy()
+	}
+	pc_sch := per_channel_symmetric_i8_scheme(0, .nearest_even, .reject)!
+	mut prm_pc_tiny, rep_pc_tiny := calibrate_tensor_f64(t_pc_tiny.as_view()!, CalibrationConfig{
+		method:     .mse_grid
+		scheme:     pc_sch
+		min_scale:  1e-200
+		grid_steps: 257
+	})!
+	defer {
+		prm_pc_tiny.destroy()
+	}
+	assert rep_pc_tiny.rmse > 0.0
+	assert math.abs(rep_pc_tiny.rmse / rep_unit.rmse - p600) <= 1e-12 * p600
+	assert math.abs(rep_pc_tiny.sqnr_db - rep_unit.sqnr_db) < 1e-9
+
+	// 3. Mixed-magnitude calibration ([127 * 2^490, 2^-100]) must normalize residuals independently
+	// of signal magnitude so MSE = 2^-201, RMSE = 2^-100.5, and SQNR ~= 3594.23 dB are exact (not 0 / +Inf).
+	mix_s := [127.0 * math.ldexp(1.0, 490), math.ldexp(1.0, -100)]
+	defer {
+		unsafe { mix_s.free() }
+	}
+	exp_mse := math.ldexp(1.0, -201)
+	exp_rmse := math.sqrt(exp_mse)
+	exp_sqnr := 10.0 * (2.0 * math.log10(127.0) + 1180.0 * math.log10(2.0))
+	mix_methods := [CalibrationMethod.absmax, .mse_grid, .histogram_mse]
+	defer {
+		unsafe { mix_methods.free() }
+	}
+	for m in mix_methods {
+		_, rep_mix := calibrate_f64(mix_s, CalibrationConfig{
+			method:     m
+			scheme:     sch
+			min_scale:  1.0
+			grid_steps: 16
+			num_bins:   32
+		})!
+		assert math.abs(rep_mix.mse - exp_mse) <= 1e-12 * exp_mse
+		assert math.abs(rep_mix.rmse - exp_rmse) <= 1e-12 * exp_rmse
+		assert math.is_finite(rep_mix.sqnr_db) && math.abs(rep_mix.sqnr_db - exp_sqnr) < 1e-6
+	}
+	// Per-channel calibrate_tensor_f64 must also compute exact mixed-magnitude MSE/RMSE/SQNR.
+	pc_mix := [127.0 * math.ldexp(1.0, 490), math.ldexp(1.0, -100), 127.0 * math.ldexp(1.0, 490),
+		math.ldexp(1.0, -100)]
+	defer {
+		unsafe { pc_mix.free() }
+	}
+	mut t_pc_mix := tensor.from_slice[f64](pc_mix, tensor.shape_2d(2, 2)!, .row_major)!
+	defer {
+		t_pc_mix.destroy()
+	}
+	mut prm_pc_mix, rep_pc_mix := calibrate_tensor_f64(t_pc_mix.as_view()!, CalibrationConfig{
+		method:    .absmax
+		scheme:    pc_sch
+		min_scale: 1.0
+	})!
+	defer {
+		prm_pc_mix.destroy()
+	}
+	assert math.abs(rep_pc_mix.mse - exp_mse) <= 1e-12 * exp_mse
+	assert math.abs(rep_pc_mix.rmse - exp_rmse) <= 1e-12 * exp_rmse
+	assert math.is_finite(rep_pc_mix.sqnr_db) && math.abs(rep_pc_mix.sqnr_db - exp_sqnr) < 1e-6
+}
+
+fn assert_sqnr_ordinary_bit_exact(samples []f64, sch QuantScheme) ! {
+	sc, rep := calibrate_f64(samples, CalibrationConfig{
+		method:    .absmax
+		scheme:    sch
+		min_scale: 0.001
+	})!
+	mut mse_acc := numeric.new_accumulator(.reject)!
+	mut sig_acc := numeric.new_accumulator(.reject)!
+	mut sig_absmax := 0.0
+	mut err_absmax := 0.0
+	for x in samples {
+		q := sc.quantize_scalar(x, .nearest_even, .reject)!
+		dq := sc.dequantize_scalar(q)!
+		d := dq - x
+		if math.abs(x) > sig_absmax {
+			sig_absmax = math.abs(x)
+		}
+		if math.abs(d) > err_absmax {
+			err_absmax = math.abs(d)
+		}
+		mse_acc.add(d * d)!
+		sig_acc.add(x * x)!
+	}
+	mse_sum := mse_acc.sum()!
+	sig_sum := sig_acc.sum()!
+	direct := 10.0 * math.log10(sig_sum / mse_sum)
+	assert math.f64_bits(rep.sqnr_db) == math.f64_bits(direct)
+	// Confirm this fixture genuinely discriminates direct ldexp+log10 from log-difference fallback.
+	_, sig_exp := math.frexp(sig_absmax)
+	_, err_exp := math.frexp(err_absmax)
+	mut s_mse_acc := numeric.new_accumulator(.reject)!
+	mut s_sig_acc := numeric.new_accumulator(.reject)!
+	for x in samples {
+		q := sc.quantize_scalar(x, .nearest_even, .reject)!
+		dq := sc.dequantize_scalar(q)!
+		es := math.ldexp(dq - x, -err_exp)
+		xs := math.ldexp(x, -sig_exp)
+		s_mse_acc.add(es * es)!
+		s_sig_acc.add(xs * xs)!
+	}
+	log_diff := 10.0 * (math.log10(s_sig_acc.sum()! / s_mse_acc.sum()!) +
+		f64(2 * (sig_exp - err_exp)) * math.log10(2.0))
+	assert math.f64_bits(direct) != math.f64_bits(log_diff)
+}
+
+fn test_calibration_sqnr_ordinary_bit_exact() {
+	// Ordinary-range CalibrationReport.sqnr_db must remain bit-identical to 10 * log10(sig_sum / mse_sum).
+	sch := symmetric_i8_scheme(.nearest_even, .reject)!
+	s1 := [127.0, 103.25]
+	s2 := [2.58, -2.25, -0.83, -2.26, -2.78]
+	defer {
+		unsafe {
+			s1.free()
+			s2.free()
+		}
+	}
+	assert_sqnr_ordinary_bit_exact(s1, sch)!
+	assert_sqnr_ordinary_bit_exact(s2, sch)!
 }

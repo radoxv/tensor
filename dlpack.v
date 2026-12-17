@@ -351,6 +351,20 @@ pub fn export_dlpack_borrowed[T](view TensorView[T]) !DLPackCapsule {
 	}
 	dldt := dt.to_dlpack()!
 	dldev := view.dev.to_dlpack()!
+	mut data_ptr := unsafe { nil }
+	mut byte_off := u64(0)
+	if !view.is_empty() {
+		data_ptr = voidptr(view.ptr)
+		byte_off = memory.checked_mul_u64(u64(view.layout.off), u64(sizeof(T))) or {
+			return translate_memory_error(err)
+		}
+		if data_ptr != unsafe { nil } {
+			_ = checked_eff_addr[T](view.ptr, view.layout.off)!
+			min_off := view.layout.min_offset()!
+			max_off := view.layout.max_offset()!
+			_, _ := checked_byte_span[T](view.ptr, min_off, max_off)!
+		}
+	}
 	ndim := view.layout.rank()
 	mut shape_ptr := unsafe { &i64(nil) }
 	mut strides_ptr := unsafe { &i64(nil) }
@@ -413,8 +427,6 @@ pub fn export_dlpack_borrowed[T](view TensorView[T]) !DLPackCapsule {
 		return errors.new_literal(err_allocation_failed, .unavailable, 'DLManagedTensorVersioned allocation failed')
 	}
 	managed = unsafe { &DLManagedTensorVersioned(managed_raw) }
-	data_ptr := if view.is_empty() { unsafe { nil } } else { voidptr(view.ptr) }
-	byte_off := if view.is_empty() { u64(0) } else { u64(view.layout.off) * u64(sizeof(T)) }
 	unsafe {
 		*managed = DLManagedTensorVersioned{
 			version:     DLPackVersion{
@@ -722,10 +734,12 @@ pub fn unsafe_view_from_dlpack[T](managed &DLManagedTensorVersioned, storage_ele
 		for i := ndim - 1; i >= 0; i-- {
 			d := shp.raw_dim(i)
 			strides[i] = running
-			if d == 0 {
-				running = 1
-			} else {
-				running = checked_mul_i64(running, d)!
+			if i > 0 {
+				if d == 0 {
+					running = 1
+				} else {
+					running = checked_mul_i64(running, d)!
+				}
 			}
 		}
 	} else {
@@ -747,7 +761,15 @@ pub fn unsafe_view_from_dlpack[T](managed &DLManagedTensorVersioned, storage_ele
 			valid:  true
 		}
 	}
-	eff_addr := u64(managed.dl_tensor.data) + managed.dl_tensor.byte_offset
+	storage_bytes := memory.checked_mul_u64(u64(storage_elems), elem_sz) or {
+		return translate_memory_error(err)
+	}
+	eff_addr := memory.checked_add_u64(u64(managed.dl_tensor.data), managed.dl_tensor.byte_offset) or {
+		return translate_memory_error(err)
+	}
+	_ = memory.checked_add_u64(u64(managed.dl_tensor.data), storage_bytes) or {
+		return translate_memory_error(err)
+	}
 	nat := memory.align_of[T]()
 	if eff_addr % nat != 0 {
 		return errors.new_literal(err_invalid_alignment, .invalid_input, 'DLPack effective address is unaligned')

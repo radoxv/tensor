@@ -375,3 +375,269 @@ fn test_dlpack_foreign_imports_and_rejections() {
 		errors.destroy_error(err)
 	}
 }
+
+fn dlpack_view_u8_helper(managed &DLManagedTensorVersioned, storage_elems i64) !TensorView[u8] {
+	return unsafe { unsafe_view_from_dlpack[u8](managed, storage_elems) }
+}
+
+fn test_dlpack_address_wrap_export_overflow_and_empty_null_strides() {
+	buf := [1.0, 2.0, 3.0, 4.0]
+	shp1 := [i64(1)]
+	str1 := [i64(1)]
+	shp_emp_rm := [max_i64, i64(2), i64(0)]
+	defer {
+		unsafe {
+			buf.free()
+			shp1.free()
+			str1.free()
+			shp_emp_rm.free()
+		}
+	}
+
+	// 1a. Isolated storage_elems * sizeof(f64) multiplication overflow (byte_offset == 0) must fail closed.
+	m_mul_f64 := DLManagedTensorVersioned{
+		version:   DLPackVersion{
+			major: 1
+			minor: 0
+		}
+		dl_tensor: DLTensor{
+			data:        voidptr(buf.data)
+			device:      DLDevice{
+				device_type: dl_device_cpu
+				device_id:   0
+			}
+			ndim:        1
+			dtype:       DLDataType{
+				code:  dl_dtype_float
+				bits:  64
+				lanes: 1
+			}
+			shape:       unsafe { &i64(shp1.data) }
+			strides:     unsafe { &i64(str1.data) }
+			byte_offset: 0
+		}
+	}
+	if _ := dlpack_view_helper(&m_mul_f64, max_i64) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// 1b. Wrapping byte_offset must fail closed with err_overflow.
+	m_wrap_f64 := DLManagedTensorVersioned{
+		version:   DLPackVersion{
+			major: 1
+			minor: 0
+		}
+		dl_tensor: DLTensor{
+			data:        voidptr(buf.data)
+			device:      DLDevice{
+				device_type: dl_device_cpu
+				device_id:   0
+			}
+			ndim:        1
+			dtype:       DLDataType{
+				code:  dl_dtype_float
+				bits:  64
+				lanes: 1
+			}
+			shape:       unsafe { &i64(shp1.data) }
+			strides:     unsafe { &i64(str1.data) }
+			byte_offset: u64(0xfffffffffffffff8)
+		}
+	}
+	if _ := dlpack_view_helper(&m_wrap_f64, max_i64) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// 1c. Nil data precedence must remain dtype-independent even when storage_elems == max_i64:
+	// empty shape [0] succeeds, non-empty shape [1] fails with err_uninitialized (not err_overflow).
+	shp0 := [i64(0)]
+	defer {
+		unsafe { shp0.free() }
+	}
+	m_nil_emp := DLManagedTensorVersioned{
+		version:   DLPackVersion{
+			major: 1
+			minor: 0
+		}
+		dl_tensor: DLTensor{
+			data:        unsafe { nil }
+			device:      DLDevice{
+				device_type: dl_device_cpu
+				device_id:   0
+			}
+			ndim:        1
+			dtype:       DLDataType{
+				code:  dl_dtype_float
+				bits:  64
+				lanes: 1
+			}
+			shape:       unsafe { &i64(shp0.data) }
+			strides:     unsafe { nil }
+			byte_offset: 0
+		}
+	}
+	v_nil_emp := dlpack_view_helper(&m_nil_emp, max_i64)!
+	assert v_nil_emp.is_empty()
+
+	m_nil_nonemp := DLManagedTensorVersioned{
+		version:   DLPackVersion{
+			major: 1
+			minor: 0
+		}
+		dl_tensor: DLTensor{
+			data:        unsafe { nil }
+			device:      DLDevice{
+				device_type: dl_device_cpu
+				device_id:   0
+			}
+			ndim:        1
+			dtype:       DLDataType{
+				code:  dl_dtype_float
+				bits:  64
+				lanes: 1
+			}
+			shape:       unsafe { &i64(shp1.data) }
+			strides:     unsafe { nil }
+			byte_offset: 0
+		}
+	}
+	if _ := dlpack_view_helper(&m_nil_nonemp, max_i64) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+
+	// 2. For 1-byte dtype u8 where storage_elems * 1 fits in u64, u64(data) + byte_offset and
+	// u64(data) + storage_bytes wraparound must each fail closed with err_overflow without dereferencing data.
+	hi_ptr := unsafe { voidptr(u64(0x9000000000000000)) }
+	m_wrap_u8_off := DLManagedTensorVersioned{
+		version:   DLPackVersion{
+			major: 1
+			minor: 0
+		}
+		dl_tensor: DLTensor{
+			data:        hi_ptr
+			device:      DLDevice{
+				device_type: dl_device_cpu
+				device_id:   0
+			}
+			ndim:        1
+			dtype:       DLDataType{
+				code:  dl_dtype_uint
+				bits:  8
+				lanes: 1
+			}
+			shape:       unsafe { &i64(shp1.data) }
+			strides:     unsafe { &i64(str1.data) }
+			byte_offset: u64(0x7000000000000000)
+		}
+	}
+	if _ := dlpack_view_u8_helper(&m_wrap_u8_off, i64(0x7000000000000001)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	m_wrap_u8_span := DLManagedTensorVersioned{
+		version:   DLPackVersion{
+			major: 1
+			minor: 0
+		}
+		dl_tensor: DLTensor{
+			data:        hi_ptr
+			device:      DLDevice{
+				device_type: dl_device_cpu
+				device_id:   0
+			}
+			ndim:        1
+			dtype:       DLDataType{
+				code:  dl_dtype_uint
+				bits:  8
+				lanes: 1
+			}
+			shape:       unsafe { &i64(shp1.data) }
+			strides:     unsafe { &i64(str1.data) }
+			byte_offset: 0
+		}
+	}
+	if _ := dlpack_view_u8_helper(&m_wrap_u8_span, i64(0x7000000000000000)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// 3. export_dlpack_borrowed must fail closed with err_overflow when layout.off * sizeof(T) overflows u64.
+	str_off := [i64(1)]
+	defer {
+		unsafe { str_off.free() }
+	}
+	lay_big_off := from_shape_strides(shape_1d(1)!, str_off, max_i64 - 1, max_i64)!
+	v_big_off := TensorView[f64]{
+		ptr:    unsafe { &f64(buf.data) }
+		layout: lay_big_off
+		dev:    cpu_device()
+		dt:     .f64
+		align:  8
+		valid:  true
+	}
+	if mut cap := export_dlpack_borrowed[f64](v_big_off) {
+		cap.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// 3b. export_dlpack_borrowed must also reject a view whose exclusive end address wraps 2^64.
+	lay_top := contiguous_layout(shape_1d(1)!, .row_major)!
+	v_top := TensorView[f64]{
+		ptr:    unsafe { &f64(voidptr(max_u64 - u64(7))) }
+		layout: lay_top
+		dev:    cpu_device()
+		dt:     .f64
+		align:  8
+		valid:  true
+	}
+	if mut cap := export_dlpack_borrowed[f64](v_top) {
+		cap.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// 4. Foreign empty tensor with null strides and huge outer dim [max_i64, 2, 0] must succeed with strides [2, 1, 1].
+	m_emp_rm := DLManagedTensorVersioned{
+		version:   DLPackVersion{
+			major: 1
+			minor: 0
+		}
+		dl_tensor: DLTensor{
+			data:        unsafe { nil }
+			device:      DLDevice{
+				device_type: dl_device_cpu
+				device_id:   0
+			}
+			ndim:        3
+			dtype:       DLDataType{
+				code:  dl_dtype_float
+				bits:  64
+				lanes: 1
+			}
+			shape:       unsafe { &i64(shp_emp_rm.data) }
+			strides:     unsafe { nil }
+			byte_offset: 0
+		}
+	}
+	v_emp_rm := dlpack_view_helper(&m_emp_rm, 0)!
+	assert v_emp_rm.is_empty() && v_emp_rm.layout().stride(0)! == 2
+		&& v_emp_rm.layout().stride(1)! == 1 && v_emp_rm.layout().stride(2)! == 1
+}

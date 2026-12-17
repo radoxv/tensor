@@ -395,3 +395,192 @@ fn test_copy_into_aliased_different_base_pointers_allow_overlap() {
 	assert copied == 3
 	assert buf.at(1)! == 11.0 && buf.at(2)! == 12.0 && buf.at(3)! == 13.0
 }
+
+fn test_layout_empty_outer_stride_slice_len1_and_offset_of_bounds() {
+	// Outer huge dim after zero dim has tiny exact strides ([2, 1, 1] / [1, 1, 2]) and must not overflow.
+	s_rm := shape_3d(max_i64, 2, 0)!
+	l_rm := contiguous_layout(s_rm, .row_major)!
+	assert l_rm.is_empty() && l_rm.stride(0)! == 2 && l_rm.stride(1)! == 1 && l_rm.stride(2)! == 1
+
+	s_cm := shape_3d(0, 2, max_i64)!
+	l_cm := contiguous_layout(s_cm, .col_major)!
+	assert l_cm.is_empty() && l_cm.stride(0)! == 1 && l_cm.stride(1)! == 1 && l_cm.stride(2)! == 2
+
+	// reshape_view into empty shape with huge outer dim must also succeed.
+	l_emp := contiguous_layout(shape_1d(0)!, .row_major)!
+	l_resh := l_emp.reshape_view(s_rm)!
+	assert l_resh.is_empty() && l_resh.stride(0)! == 2 && l_resh.stride(1)! == 1
+		&& l_resh.stride(2)! == 1
+
+	// Genuine suffix overflow ([0, max_i64, max_i64] row_major) must still fail with err_overflow.
+	s_suf := shape_3d(0, max_i64, max_i64)!
+	if _ := contiguous_layout(s_suf, .row_major) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// offset_of must check all axis bounds before multiplying earlier axes (consistent with offset_of_3d).
+	oob_idx := [int(max_i64 - 1), 1, 0]
+	defer {
+		unsafe { oob_idx.free() }
+	}
+	if _ := l_rm.offset_of(oob_idx) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_out_of_bounds
+		errors.destroy_error(err)
+	}
+	if _ := l_rm.offset_of_3d(max_i64 - 1, 1, 0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_out_of_bounds
+		errors.destroy_error(err)
+	}
+
+	// Slicing to length 1 on an axis with extreme stride must not spuriously overflow and retains stride.
+	min_s := [min_i64]
+	defer {
+		unsafe { min_s.free() }
+	}
+	l_min := from_shape_strides(shape_1d(1)!, min_s, 0, 1)!
+	l_min_sl := l_min.slice_axis(0, 0, 1, 2)!
+	assert l_min_sl.shape().dim(0)! == 1 && l_min_sl.offset_of_1d(0)! == 0
+		&& l_min_sl.stride(0)! == min_i64
+
+	// Slicing or flipping an empty layout with caller-supplied extreme stride must not spuriously overflow.
+	emp_ext_s := [i64(1), max_i64]
+	emp_min_s := [i64(1), min_i64]
+	defer {
+		unsafe {
+			emp_ext_s.free()
+			emp_min_s.free()
+		}
+	}
+	l_emp_ext := from_shape_strides(shape_2d(0, 4)!, emp_ext_s, 0, 0)!
+	l_emp_sl := l_emp_ext.slice_axis(1, 0, 4, 2)!
+	assert l_emp_sl.is_empty() && l_emp_sl.shape().dim(1)! == 2
+		&& l_emp_sl.stride(1)! == max_i64
+	l_emp_min := from_shape_strides(shape_2d(0, 4)!, emp_min_s, 0, 0)!
+	l_emp_fl := l_emp_min.flip_axis(1)!
+	assert l_emp_fl.is_empty() && l_emp_fl.stride(1)! == min_i64 && l_emp_fl.flip_axis(1)!.equals(l_emp_min)
+}
+
+fn test_views_overlap_and_check_overlap_u64_overflow_fail_closed() {
+	mut buf := [1.0, 2.0, 3.0, 4.0]
+	str_huge := [max_i64 - 1]
+	str_one := [i64(1)]
+	defer {
+		unsafe {
+			buf.free()
+			str_huge.free()
+			str_one.free()
+		}
+	}
+	lay_huge := from_shape_strides(shape_1d(2)!, str_huge, 0, max_i64)!
+	v_huge := TensorView[f64]{
+		ptr:    unsafe { &f64(buf.data) }
+		layout: lay_huge
+		dev:    cpu_device()
+		dt:     .f64
+		align:  memory.align_of[f64]()
+		valid:  true
+	}
+	lay_norm := contiguous_layout(shape_1d(2)!, .row_major)!
+	v_norm := TensorView[f64]{
+		ptr:    unsafe { &f64(buf.data) }
+		layout: lay_norm
+		dev:    cpu_device()
+		dt:     .f64
+		align:  memory.align_of[f64]()
+		valid:  true
+	}
+	// u64(max_off + 1) * sizeof(f64) overflows u64 -> views_overlap MUST fail closed (true), symmetric & asymmetric.
+	assert views_overlap(v_huge, v_huge)
+	assert views_overlap(v_norm, v_huge)
+	assert views_overlap(v_huge, v_norm)
+
+	mut mv_huge := TensorMutView[f64]{
+		ptr:    unsafe { &f64(buf.data) }
+		layout: lay_huge
+		dev:    cpu_device()
+		dt:     .f64
+		align:  memory.align_of[f64]()
+		valid:  true
+	}
+	if _ := check_tensor_overlap(mv_huge, v_huge, .forbid_overlap) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	if _ := check_tensor_overlap(mv_huge, v_norm, .forbid_overlap) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	// as_memory_view and as_memory_mut_view must reject both offset-multiply wrap and end-address wrap.
+	lay_off_wrap := from_shape_strides(shape_1d(1)!, str_one, i64(u64(1) << 61), max_i64)!
+	v_off_wrap := TensorView[f64]{
+		ptr:    unsafe { &f64(buf.data) }
+		layout: lay_off_wrap
+		dev:    cpu_device()
+		dt:     .f64
+		align:  memory.align_of[f64]()
+		valid:  true
+	}
+	if _ := v_off_wrap.as_memory_view() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	mut mv_off_wrap := TensorMutView[f64]{
+		ptr:    unsafe { &f64(buf.data) }
+		layout: lay_off_wrap
+		dev:    cpu_device()
+		dt:     .f64
+		align:  memory.align_of[f64]()
+		valid:  true
+	}
+	if _ := mv_off_wrap.as_memory_mut_view() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+
+	lay_end_wrap := contiguous_layout(shape_1d(1)!, .row_major)!
+	top_ptr := unsafe { &f64(voidptr(max_u64 - u64(7))) }
+	v_end_wrap := TensorView[f64]{
+		ptr:    top_ptr
+		layout: lay_end_wrap
+		dev:    cpu_device()
+		dt:     .f64
+		align:  memory.align_of[f64]()
+		valid:  true
+	}
+	if _ := v_end_wrap.as_memory_view() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	mut mv_end_wrap := TensorMutView[f64]{
+		ptr:    top_ptr
+		layout: lay_end_wrap
+		dev:    cpu_device()
+		dt:     .f64
+		align:  memory.align_of[f64]()
+		valid:  true
+	}
+	if _ := mv_end_wrap.as_memory_mut_view() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+}

@@ -267,6 +267,46 @@ fn outer_offset(base i64, outer_ndim int, strides [16]i64, coords [16]i64) i64 {
 	return acc
 }
 
+fn check_view_finite_f64(v TensorView[f64]) ! {
+	if v.is_empty() {
+		return
+	}
+	it := collapse_layouts_1(v.layout)
+	n := it.inner_len
+	s0 := it.inner_s0
+	mut coords := [16]i64{}
+	for {
+		o0 := outer_offset(it.off0, it.outer_ndim, it.outer_s0, coords)
+		if s0 == 0 {
+			if !math.is_finite(unsafe { v.ptr[o0] }) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite input under reject policy')
+			}
+		} else if s0 == 1 {
+			p := unsafe { v.ptr + o0 }
+			for j := i64(0); j < n; j++ {
+				if !math.is_finite(unsafe { p[j] }) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite input under reject policy')
+				}
+			}
+		} else if s0 == -1 {
+			for j := i64(0); j < n; j++ {
+				if !math.is_finite(unsafe { v.ptr[o0 - j] }) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite input under reject policy')
+				}
+			}
+		} else {
+			for j := i64(0); j < n; j++ {
+				if !math.is_finite(unsafe { v.ptr[o0 + j * s0] }) {
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite input under reject policy')
+				}
+			}
+		}
+		if !advance_outer(it.outer_ndim, it.outer_dims, mut coords) {
+			break
+		}
+	}
+}
+
 // sum_f64 reduces all logical elements of v under explicit FpMode and NanPolicy.
 // Delegates C-contiguous views directly to kernels.sum_view_f64.
 pub fn sum_f64(v TensorView[f64], mode kernels.FpMode, nan_policy kernels.NanPolicy) !f64 {
@@ -845,6 +885,10 @@ pub fn add_into_f64(mut out TensorMutView[f64], a TensorView[f64], b TensorView[
 	check_tensor_overlap(out, ba, alias_policy)!
 	check_tensor_overlap(out, bb, alias_policy)!
 	if bshape.is_empty() {
+		if nan_policy == .reject {
+			check_view_finite_f64(a)!
+			check_view_finite_f64(b)!
+		}
 		return
 	}
 	if alias_policy == .forbid_overlap && out.is_c_contiguous() && ba.is_c_contiguous()
@@ -1270,6 +1314,10 @@ pub fn matmul_into_f64(mut out TensorMutView[f64], a TensorView[f64], b TensorVi
 	check_tensor_overlap(out, a, .forbid_overlap)!
 	check_tensor_overlap(out, b, .forbid_overlap)!
 	if m == 0 || n == 0 {
+		if nan_policy == .reject {
+			check_view_finite_f64(a)!
+			check_view_finite_f64(b)!
+		}
 		return
 	}
 	if k == 0 {

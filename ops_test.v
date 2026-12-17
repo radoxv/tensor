@@ -859,3 +859,59 @@ fn test_ops_collapse_differential_matrix_and_atomicity() {
 	assert math.f64_bits(sum_f64(lc_s0, .approx, .reject)!) == math.f64_bits(oracle_sum_f64_nd(lc_s0,
 		.approx))
 }
+
+fn test_ops_empty_output_rejects_nonempty_nan_operands() {
+	mut t_emp_row := zeros[f64](shape_2d(0, 1)!, .row_major)!
+	mut t_emp_col := zeros[f64](shape_2d(1, 0)!, .row_major)!
+	mut t_nan := full[f64](shape_2d(1, 1)!, math.nan(), .row_major)!
+	mut t_out_r := zeros[f64](shape_2d(0, 1)!, .row_major)!
+	mut t_out_c := zeros[f64](shape_2d(1, 0)!, .row_major)!
+	defer {
+		t_emp_row.destroy()
+		t_emp_col.destroy()
+		t_nan.destroy()
+		t_out_r.destroy()
+		t_out_c.destroy()
+	}
+	mut omv_r := t_out_r.as_mut_view()!
+	mut omv_c := t_out_c.as_mut_view()!
+
+	// add_into_f64 under .reject must reject non-empty NaN operand even when broadcasted output is empty.
+	if _ := add_into_f64(mut omv_r, t_emp_row.as_view()!, t_nan.as_view()!, .forbid_overlap,
+		.reject)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	if _ := add_into_f64(mut omv_r, t_nan.as_view()!, t_emp_row.as_view()!, .forbid_overlap,
+		.reject)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	// .propagate permits NaN on empty output.
+	add_into_f64(mut omv_r, t_emp_row.as_view()!, t_nan.as_view()!, .forbid_overlap, .propagate)!
+
+	// matmul_into_f64 under .reject must reject non-empty NaN operand when m == 0 or n == 0.
+	if _ := matmul_into_f64(mut omv_r, t_emp_row.as_view()!, t_nan.as_view()!, .strict,
+		.reject)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	if _ := matmul_into_f64(mut omv_c, t_nan.as_view()!, t_emp_col.as_view()!, .strict,
+		.reject)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	matmul_into_f64(mut omv_r, t_emp_row.as_view()!, t_nan.as_view()!, .strict, .propagate)!
+}

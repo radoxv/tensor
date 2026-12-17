@@ -194,20 +194,24 @@ pub fn contiguous_layout(shape Shape, order MemoryOrder) !TensorLayout {
 			for i := ndim - 1; i >= 0; i-- {
 				d := shape.raw_dim(i)
 				strides[i] = running
-				if d == 0 {
-					running = 1
-				} else {
-					running = checked_mul_i64(running, d)!
+				if i > 0 {
+					if d == 0 {
+						running = 1
+					} else {
+						running = checked_mul_i64(running, d)!
+					}
 				}
 			}
 		} else {
 			for i := 0; i < ndim; i++ {
 				d := shape.raw_dim(i)
 				strides[i] = running
-				if d == 0 {
-					running = 1
-				} else {
-					running = checked_mul_i64(running, d)!
+				if i + 1 < ndim {
+					if d == 0 {
+						running = 1
+					} else {
+						running = checked_mul_i64(running, d)!
+					}
 				}
 			}
 		}
@@ -309,13 +313,16 @@ pub fn (l TensorLayout) offset_of(indices []int) !i64 {
 	if indices.len != l.shp.ndim {
 		return errors.new_literal(err_shape_mismatch, .invalid_input, 'index rank mismatch')
 	}
-	mut acc := l.off
 	for i := 0; i < l.shp.ndim; i++ {
 		idx := i64(indices[i])
 		dim := l.shp.raw_dim(i)
 		if idx < 0 || idx >= dim {
 			return errors.new_literal(err_out_of_bounds, .invalid_input, 'index out of bounds')
 		}
+	}
+	mut acc := l.off
+	for i := 0; i < l.shp.ndim; i++ {
+		idx := i64(indices[i])
 		if idx != 0 {
 			delta := checked_mul_i64(idx, l.raw_stride(i))!
 			acc = checked_add_i64(acc, delta)!
@@ -603,7 +610,14 @@ pub fn (l TensorLayout) slice_axis(axis int, start i64, end i64, step i64) !Tens
 			off_delta := checked_mul_i64(start, l.raw_stride(axis))!
 			new_off = checked_add_i64(new_off, off_delta)!
 		}
-		new_strides[axis] = checked_mul_i64(l.raw_stride(axis), step)!
+		if new_dims[axis] == 1 || l.shp.is_empty() {
+			new_strides[axis] = checked_mul_i64(l.raw_stride(axis), step) or {
+				errors.destroy_error(err)
+				l.raw_stride(axis)
+			}
+		} else {
+			new_strides[axis] = checked_mul_i64(l.raw_stride(axis), step)!
+		}
 	}
 	shp := build_shape_from_buf(l.shp.ndim, new_dims)!
 	return from_shape_strides_buf(shp, new_strides, new_off, l.buf_len)
@@ -622,7 +636,14 @@ pub fn (l TensorLayout) flip_axis(axis int) !TensorLayout {
 		return l
 	}
 	s := l.raw_stride(axis)
-	neg_s := checked_neg_i64(s)!
+	neg_s := if l.shp.is_empty() {
+		checked_neg_i64(s) or {
+			errors.destroy_error(err)
+			s
+		}
+	} else {
+		checked_neg_i64(s)!
+	}
 	mut new_off := l.off
 	if !l.shp.is_empty() {
 		delta := checked_mul_i64(d - 1, s)!
@@ -675,11 +696,13 @@ pub fn (l TensorLayout) reshape_view(target Shape) !TensorLayout {
 		mut running := i64(1)
 		for j := target.ndim - 1; j >= 0; j-- {
 			out_strides[j] = running
-			d := target.raw_dim(j)
-			if d == 0 {
-				running = 1
-			} else {
-				running = checked_mul_i64(running, d)!
+			if j > 0 {
+				d := target.raw_dim(j)
+				if d == 0 {
+					running = 1
+				} else {
+					running = checked_mul_i64(running, d)!
+				}
 			}
 		}
 		return from_shape_strides_buf(target, out_strides, l.off, l.buf_len)
