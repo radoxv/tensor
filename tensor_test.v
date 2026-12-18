@@ -584,3 +584,82 @@ fn test_views_overlap_and_check_overlap_u64_overflow_fail_closed() {
 		errors.destroy_error(err)
 	}
 }
+
+struct TensorTsanArg {
+mut:
+	tensor_ptr voidptr = unsafe { nil }
+	worker_id  int
+	ok         bool
+	sum        f64
+}
+
+fn tensor_tsan_worker(raw voidptr) bool {
+	mut arg := unsafe { &TensorTsanArg(raw) }
+	t := unsafe { &Tensor[f64](arg.tensor_ptr) }
+	v := t.as_view() or {
+		errors.destroy_error(err)
+		return false
+	}
+	mut acc := 0.0
+	for iter := 0; iter < 64; iter++ {
+		s := sum_f64(v, .strict, .reject) or {
+			errors.destroy_error(err)
+			return false
+		}
+		acc += s
+	}
+	arg.sum = acc
+	arg.ok = true
+	return true
+}
+
+fn test_concurrent_tensor_view_reads_tsan() {
+	vals := [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+	defer {
+		unsafe { vals.free() }
+	}
+	shp := shape_1d(8) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut t := &Tensor[f64]{}
+	unsafe {
+		*t = from_slice[f64](vals, shp, .row_major) or {
+			free(t)
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+	}
+	defer {
+		t.destroy()
+		unsafe { free(t) }
+	}
+	worker_count := 4
+	mut args := []TensorTsanArg{len: worker_count, cap: worker_count}
+	defer {
+		unsafe { args.free() }
+	}
+	for i := 0; i < worker_count; i++ {
+		args[i] = TensorTsanArg{
+			tensor_ptr: voidptr(t)
+			worker_id:  i
+		}
+	}
+	mut threads := []thread bool{cap: worker_count}
+	for i := 0; i < worker_count; i++ {
+		threads << spawn tensor_tsan_worker(voidptr(unsafe { &args[i] }))
+	}
+	mut results := threads.wait()
+	defer {
+		unsafe {
+			threads.free()
+			results.free()
+		}
+	}
+	assert results.len == worker_count
+	for i := 0; i < worker_count; i++ {
+		assert results[i] && args[i].ok && args[i].sum == 36.0 * 64.0
+	}
+}

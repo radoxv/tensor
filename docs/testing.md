@@ -31,3 +31,8 @@ through layered, non-overlapping gates.
 - **Countergreen review:** before publishing a green release, run a Countergreen
   test-adequacy pass over changed lines to identify surviving plausible bugs or
   missing boundary assertions.
+
+## ThreadSanitizer (`make tsan` / `make check-ci`)
+
+- `make tsan` compiles and executes `tensor_test.v ops_test.v quantized/quantized_test.v` under `-gc none -cc gcc -fsanitize=thread` (with `setarch "$(uname -m)" -R` and `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`) exercising concurrent `spawn` workers with `0` data races.
+- `make check-ci` runs `make check` followed by `make tsan` (matching Linux CI `run_tsan: true`).

@@ -4,6 +4,8 @@ All notable changes to `radoxv/tensor` are documented in this file.
 
 ## [Unreleased]
 
+
+- **CI & Concurrency (`tensor_test.v`, `Makefile`, `.github/workflows/ci.yml`, `docs/testing.md`, `README.md`):** add multi-threaded `spawn` ThreadSanitizer tests under `-gc none`, add `make tsan` and `make check-ci`, and enable `run_tsan: true` in CI.
 - Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
 
 ## 0.2.1
