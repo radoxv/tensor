@@ -1,31 +1,13 @@
-# Evidence and Reproducibility
+# Evidence & Reproducibility — `radoxv/tensor`
 
-`tools/drift/run-drift.sh` allocates a fresh `.drift-work/run.*` directory per
-invocation after verifying the CLI digest and vendored bridge checksums.
-Resolved views, the mutant plan, proof shards, native output, toolchain/commit
-metadata, and exit code remain retained on success or failure. Never mix shards
-across invocations or reuse stale evidence from earlier commits.
+## Local & CI Evidence
 
-For authenticated DRIFT CLI installation, verify the upstream release signature
-and trust root, then write the verified **executable** SHA-256 as one hex digest
-in `tools/drift/cli.sha256`. This digest is platform-specific; never derive it
-from an unverified download.
+- `tools/drift/run-drift.sh` allocates a fresh `.drift-work/run.*` directory per invocation with resolved contract views, observation shards, toolchain metadata, commit SHA, and exit status.
+- Never mix or reuse stale shards across commits or fabricate observations.
+- Verify vendored bridge integrity via `make bridge-provenance` (`sha256sum -c tools/drift/bridges/drift_v/PROVENANCE.sha256`).
+- Run the repository verification targets (`make check` or individual `make` gates) and attach the current HEAD output to PRs and release handoffs.
 
-`bash tools/drift/run-drift.sh pilot` runs the local gate;
-`bash tools/drift/run-drift.sh release` requests the explicit upstream release
-phase. Neither establishes trusted workflow provenance or independently
-observed acceptance by itself. Missing required evidence is a blocker, never a
-waiver.
+## Claim Integrity
 
-## Current Contract Status
-
-`.drift/config.toml` and all 5 contracts in `.drift/contracts/tensor-*.toml`
-(55 cases total) use schema `0.3` with the vendored MIT V bridge in
-`tools/drift/bridges/drift_v/` (`make bridge-provenance`). Three unchanged
-contracts (`tensor-core`, `tensor-ops`, `tensor-dlpack`) remain owner-approved
-and green; the two updated `v0.2.0` contracts (`tensor-quantized`,
-`tensor-quantized-packed`) have all bound proof tests passing locally under both
-TCC (`make drift-gate`) and GCC AVX2 (`make drift-gate-gcc`) and await explicit
-owner `drift approve` before release qualification. Protected upstream
-CI workflows and owner-authenticated CLI digests (`tools/drift/cli.sha256`)
-remain governed by `docs/governance.md`.
+- Passing checks prove only the exercised cases, fixtures, and platforms; missing evidence is a blocker, not a waiver.
+- Release closeout and scoped completion claims should be verified against current HEAD Git, CI, and DRIFT receipts (for example with [Assertide](https://github.com/rad-ox/assertide), which carries no approval authority).
